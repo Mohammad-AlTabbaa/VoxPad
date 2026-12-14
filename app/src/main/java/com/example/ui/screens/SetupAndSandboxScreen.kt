@@ -97,6 +97,7 @@ fun SetupAndSandboxScreen(
             item {
                 HeroBannerCard(
                     engineReady = engineReady,
+                    hasDownloadedModel = hasDownloadedModel,
                     activeVariant = activeVariant
                 )
             }
@@ -175,6 +176,7 @@ fun SetupAndSandboxScreen(
 @Composable
 private fun HeroBannerCard(
     engineReady: Boolean,
+    hasDownloadedModel: Boolean,
     activeVariant: LanguageVariant?
 ) {
     ElevatedCard(
@@ -215,10 +217,10 @@ private fun HeroBannerCard(
                     color = Color.White.copy(alpha = 0.14f)
                 ) {
                     Text(
-                        text = if (engineReady) {
-                            "TinyASR WASM Engine Ready • ${activeVariant?.label ?: "No Model Active"}"
-                        } else {
-                            "Initializing TinyASR Runtime…"
+                        text = when {
+                            !hasDownloadedModel -> "TinyASR Offline • Download a Language Pack"
+                            engineReady -> "TinyASR WASM Engine Ready • ${activeVariant?.label ?: "Offline"}"
+                            else -> "Warming Up TinyASR Runtime…"
                         },
                         style = MaterialTheme.typography.labelSmall,
                         color = Color(0xFFE2F1FF),

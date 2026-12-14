@@ -80,6 +80,9 @@ class DictationCoordinator(
             }.collect { (pack, variant) ->
                 _activePack.value = pack
                 _activeVariant.value = variant
+                if (pack != null) {
+                    engine.warmUp()
+                }
             }
         }
 

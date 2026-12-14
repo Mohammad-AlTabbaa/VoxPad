@@ -2,10 +2,12 @@ package com.example.asr
 
 import android.annotation.SuppressLint
 import android.content.Context
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.util.Base64
 import android.webkit.JavascriptInterface
+import android.webkit.RenderProcessGoneDetail
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
@@ -61,11 +63,12 @@ class TinyAsrWasmEngine(
     private val _events = MutableSharedFlow<TinyAsrEngineEvent>(extraBufferCapacity = 64)
     val events: SharedFlow<TinyAsrEngineEvent> = _events.asSharedFlow()
 
-    private val readyDeferred = CompletableDeferred<Unit>()
+    @Volatile
+    private var readyDeferred = CompletableDeferred<Unit>()
     private val loadMutex = Mutex()
     private val pendingModelLoads = mutableMapOf<String, CompletableDeferred<Unit>>()
 
-    init {
+    fun warmUp() {
         mainHandler.post { initWebView() }
     }
 
@@ -78,6 +81,9 @@ class TinyAsrWasmEngine(
             settings.allowFileAccess = false
             settings.allowContentAccess = false
             settings.cacheMode = WebSettings.LOAD_NO_CACHE
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                settings.safeBrowsingEnabled = false
+            }
             addJavascriptInterface(JsBridge(), "AndroidBridge")
             webViewClient = object : WebViewClient() {
                 override fun shouldInterceptRequest(
@@ -93,10 +99,32 @@ class TinyAsrWasmEngine(
                         else -> null
                     }
                 }
+
+                override fun onRenderProcessGone(
+                    view: WebView?,
+                    detail: RenderProcessGoneDetail?
+                ): Boolean {
+                    resetWebViewAfterCrash()
+                    return true
+                }
             }
             loadUrl("https://appassets.androidplatform.net/assets/tinyasr/bridge.html")
         }
         webView = wv
+    }
+
+    private fun resetWebViewAfterCrash() {
+        mainHandler.post {
+            webView?.destroy()
+            webView = null
+            _engineReady.value = false
+            _loadedModels.value = emptySet()
+            readyDeferred = CompletableDeferred()
+            pendingModelLoads.values.forEach {
+                it.completeExceptionally(IllegalStateException("Speech runtime restarted"))
+            }
+            pendingModelLoads.clear()
+        }
     }
 
     private fun serveAsset(assetPath: String): WebResourceResponse? {
@@ -138,6 +166,7 @@ class TinyAsrWasmEngine(
 
     suspend fun ensureModelLoaded(fileName: String): Result<Unit> = loadMutex.withLock {
         runCatching {
+            warmUp()
             withTimeout(25_000L) { readyDeferred.await() }
             if (_loadedModels.value.contains(fileName)) return@runCatching
             val deferred = CompletableDeferred<Unit>()
