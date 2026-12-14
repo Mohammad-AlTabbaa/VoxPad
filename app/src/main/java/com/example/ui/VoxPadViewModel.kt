@@ -1,0 +1,201 @@
+package com.example.ui
+
+import android.app.Application
+import android.content.ComponentName
+import android.net.Uri
+import android.provider.Settings
+import android.view.inputmethod.InputMethodManager
+import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.viewModelScope
+import com.example.VoxPadApp
+import com.example.asr.DictationStatus
+import com.example.asr.TranscriptAction
+import com.example.data.LanguageVariant
+import com.example.data.ModelInstallState
+import com.example.data.TinyAsrModelPack
+import com.example.data.UserPreferences
+import com.example.ime.VoiceInputMethodService
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharingStarted
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.launch
+
+data class SystemSetupStatus(
+    val hasMicPermission: Boolean = false,
+    val isImeEnabled: Boolean = false,
+    val isImeSelected: Boolean = false
+)
+
+data class SandboxTranscriptState(
+    val committed: String = "",
+    val composing: String = ""
+) {
+    val fullText: String
+        get() = if (composing.isEmpty()) committed else committed + composing
+}
+
+class VoxPadViewModel(application: Application) : AndroidViewModel(application) {
+
+    private val app = application as VoxPadApp
+    private val repository = app.repository
+    private val preferences = app.preferences
+    private val coordinator = app.dictationCoordinator
+
+    val userPreferences: StateFlow<UserPreferences> = preferences.preferencesFlow
+        .stateIn(viewModelScope, SharingStarted.Eagerly, UserPreferences())
+
+    val allPacks: StateFlow<List<TinyAsrModelPack>> = repository.allPacks
+    val installStates: StateFlow<Map<String, ModelInstallState>> = repository.installStates
+    val dictationStatus: StateFlow<DictationStatus> = coordinator.status
+    val activePack: StateFlow<TinyAsrModelPack?> = coordinator.activePack
+    val activeVariant: StateFlow<LanguageVariant?> = coordinator.activeVariant
+    val engineReady: StateFlow<Boolean> = app.wasmEngine.engineReady
+
+    private val _systemStatus = MutableStateFlow(SystemSetupStatus())
+    val systemStatus: StateFlow<SystemSetupStatus> = _systemStatus.asStateFlow()
+
+    private val _sandbox = MutableStateFlow(SandboxTranscriptState())
+    val sandbox: StateFlow<SandboxTranscriptState> = _sandbox.asStateFlow()
+
+    private val _statusBanner = MutableStateFlow<String?>(null)
+    val statusBanner: StateFlow<String?> = _statusBanner.asStateFlow()
+
+    private var isSandboxOwnerActive = false
+
+    init {
+        refreshSystemStatus()
+        viewModelScope.launch {
+            coordinator.actions.collect { action ->
+                if (!isSandboxOwnerActive) return@collect
+                when (action) {
+                    is TranscriptAction.SetComposing -> {
+                        _sandbox.value = _sandbox.value.copy(composing = action.text)
+                    }
+                    is TranscriptAction.CommitText -> {
+                        _sandbox.value = SandboxTranscriptState(
+                            committed = _sandbox.value.committed + action.text,
+                            composing = ""
+                        )
+                    }
+                    is TranscriptAction.ClearComposing -> {
+                        val cur = _sandbox.value
+                        if (cur.composing.isNotEmpty()) {
+                            _sandbox.value = SandboxTranscriptState(
+                                committed = cur.committed + cur.composing,
+                                composing = ""
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fun refreshSystemStatus() {
+        val imm = app.getSystemService(InputMethodManager::class.java)
+        val expectedComponent = ComponentName(app, VoiceInputMethodService::class.java)
+        val enabledIds = imm?.enabledInputMethodList?.map { it.component }.orEmpty()
+        val isEnabled = enabledIds.any { it == expectedComponent }
+        val defaultIme = Settings.Secure.getString(app.contentResolver, Settings.Secure.DEFAULT_INPUT_METHOD)
+        val isSelected = defaultIme == expectedComponent.flattenToShortString() ||
+            defaultIme == expectedComponent.flattenToString()
+
+        _systemStatus.value = SystemSetupStatus(
+            hasMicPermission = coordinator.hasMicPermission(),
+            isImeEnabled = isEnabled,
+            isImeSelected = isSelected
+        )
+    }
+
+    fun toggleSandboxDictation() {
+        isSandboxOwnerActive = true
+        coordinator.toggleDictation(OWNER_SANDBOX)
+    }
+
+    fun stopSandboxDictation() {
+        coordinator.stopDictation(OWNER_SANDBOX)
+        isSandboxOwnerActive = false
+    }
+
+    fun updateSandboxManualText(text: String) {
+        _sandbox.value = SandboxTranscriptState(committed = text, composing = "")
+    }
+
+    fun clearSandbox() {
+        _sandbox.value = SandboxTranscriptState()
+    }
+
+    fun cycleActiveLanguage() {
+        coordinator.cycleDownloadedLanguage()
+    }
+
+    fun selectActiveLanguage(modelId: String, langCode: String) {
+        viewModelScope.launch {
+            preferences.setActiveLanguage(modelId, langCode)
+        }
+    }
+
+    fun downloadModel(pack: TinyAsrModelPack) {
+        repository.downloadModel(pack)
+    }
+
+    fun cancelDownload(modelId: String) {
+        repository.cancelDownload(modelId)
+    }
+
+    fun deleteModel(modelId: String) {
+        viewModelScope.launch {
+            repository.deleteModel(modelId)
+        }
+    }
+
+    fun addCustomUrlModel(name: String, langCode: String, url: String, isRtl: Boolean) {
+        viewModelScope.launch {
+            repository.addCustomUrlModel(name, langCode, url, isRtl)
+        }
+    }
+
+    fun importLocalModel(uri: Uri, langCode: String, isRtl: Boolean) {
+        viewModelScope.launch {
+            val result = repository.importLocalModel(uri, langCode, isRtl)
+            _statusBanner.value = result.fold(
+                onSuccess = { "Imported ${it.displayName} and set as active." },
+                onFailure = { it.message ?: "Failed to import model file." }
+            )
+        }
+    }
+
+    fun dismissBanner() {
+        _statusBanner.value = null
+    }
+
+    fun setAutoPunctuation(enabled: Boolean) {
+        viewModelScope.launch { preferences.setAutoPunctuation(enabled) }
+    }
+
+    fun setAutoCapitalize(enabled: Boolean) {
+        viewModelScope.launch { preferences.setAutoCapitalize(enabled) }
+    }
+
+    fun setHapticsEnabled(enabled: Boolean) {
+        viewModelScope.launch { preferences.setHapticsEnabled(enabled) }
+    }
+
+    fun setPushToTalkMode(enabled: Boolean) {
+        viewModelScope.launch { preferences.setPushToTalkMode(enabled) }
+    }
+
+    fun setDynamicColor(enabled: Boolean) {
+        viewModelScope.launch { preferences.setDynamicColor(enabled) }
+    }
+
+    fun clearError() {
+        coordinator.clearError()
+    }
+
+    companion object {
+        private const val OWNER_SANDBOX = "sandbox"
+    }
+}

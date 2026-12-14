@@ -1,0 +1,213 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>TinyASR Bridge</title>
+</head>
+<body>
+<script>
+const ASSET_BASE = "https://appassets.androidplatform.net/assets/tinyasr/";
+const MODEL_BASE = "https://appassets.androidplatform.net/models/";
+
+const workerCode = `
+let x = null;
+const models = {};
+const BEAM = 1;
+let S = 0, M = 0;
+let MEM = null;
+let vad = null, para = null;
+
+const mem = () => new Uint8Array(MEM.buffer);
+function put(b) { const p = x.tinyasr_alloc(b.length); mem().set(b, p); return [p, b.length]; }
+function cstr(s) { return put(new TextEncoder().encode(s + "\\0")); }
+function str(p) {
+  if (!p) return null;
+  const m = mem();
+  let e = p;
+  while (m[e]) e++;
+  return new TextDecoder().decode(m.slice(p, e));
+}
+function free([p, n]) { x.tinyasr_dealloc(p, n); }
+function withPcm(a, f) {
+  const p = x.tinyasr_alloc(a.length * 4);
+  new Float32Array(MEM.buffer, p, a.length).set(a);
+  try { return f(p); } finally { x.tinyasr_dealloc(p, a.length * 4); }
+}
+
+function loadModel(file, buf) {
+  if (models[file]) return;
+  const a = put(new Uint8Array(buf));
+  const v = put(vad);
+  const err = x.tinyasr_alloc(256);
+  const m = x.tinyasr_load(a[0], a[1], v[0], v[1], err, 256);
+  free(a);
+  free(v);
+  const e = str(err);
+  x.tinyasr_dealloc(err, 256);
+  if (!m) throw new Error(e || ("Failed to load model " + file));
+  if (para) {
+    const pb = put(para);
+    const pe = x.tinyasr_alloc(256);
+    x.tinyasr_set_para(m, pb[0], pb[1], pe, 256);
+    free(pb);
+    x.tinyasr_dealloc(pe, 256);
+  }
+  models[file] = m;
+}
+
+function stopSession() {
+  if (!S) return;
+  const raw = str(x.tinyasr_session_finish(S));
+  if (raw) postMessage({ type: "events", ev: JSON.parse(raw) });
+  x.tinyasr_session_free(S);
+  S = 0;
+}
+
+onmessage = ev => {
+  const m = ev.data;
+  try {
+    if (m.type === "init") {
+      const now = () => performance.now() / 1000;
+      vad = new Uint8Array(m.vad);
+      para = m.para ? new Uint8Array(m.para) : null;
+      x = new WebAssembly.Instance(new WebAssembly.Module(m.wasm), { env: { now } }).exports;
+      MEM = x.memory;
+      postMessage({ type: "ready" });
+    } else if (m.type === "model") {
+      const t = performance.now();
+      loadModel(m.file, m.buf);
+      postMessage({ type: "loaded", file: m.file, ms: Math.round(performance.now() - t) });
+    } else if (m.type === "start") {
+      stopSession();
+      M = models[m.file];
+      if (!M) throw new Error("Model not loaded: " + m.file);
+      const l = cstr(m.langs);
+      const s0 = m.start ? cstr(m.start) : null;
+      S = x.tinyasr_session_new(M, l[0], s0 ? s0[0] : 0, x.tinyasr_clock(), BEAM, 0);
+      free(l);
+      if (s0) free(s0);
+      postMessage({ type: "started", file: m.file });
+    } else if (m.type === "audio") {
+      if (S) {
+        const raw = str(withPcm(m.x, p => x.tinyasr_session_push(S, p, m.x.length)));
+        if (raw) {
+          const parsed = JSON.parse(raw);
+          if (parsed && parsed.length) postMessage({ type: "events", ev: parsed });
+        }
+      }
+    } else if (m.type === "stop") {
+      stopSession();
+      postMessage({ type: "stopped" });
+    }
+  } catch (err) {
+    postMessage({ type: "error", text: String(err && err.stack ? err.stack : err) });
+  }
+};
+`;
+
+let worker = null;
+const loadedFiles = new Set();
+
+function notifyAndroid(method, ...args) {
+  if (window.AndroidBridge && typeof window.AndroidBridge[method] === "function") {
+    window.AndroidBridge[method](...args);
+  }
+}
+
+async function fetchBuf(url) {
+  const res = await fetch(url);
+  if (!res.ok) throw new Error("HTTP " + res.status + " for " + url);
+  return await res.arrayBuffer();
+}
+
+async function boot() {
+  try {
+    let wasm = null;
+    try {
+      const relaxed = await fetchBuf(ASSET_BASE + "tinyasr-relaxed.wasm");
+      if (WebAssembly.validate(relaxed)) wasm = relaxed;
+    } catch (_) {}
+    if (!wasm) {
+      wasm = await fetchBuf(ASSET_BASE + "tinyasr.wasm");
+    }
+    const vad = await fetchBuf(ASSET_BASE + "silero_vad.onnx");
+    let para = null;
+    try {
+      para = await fetchBuf(ASSET_BASE + "tinypar.tpar");
+    } catch (_) {}
+
+    const blob = new Blob([workerCode], { type: "text/javascript" });
+    worker = new Worker(URL.createObjectURL(blob));
+    worker.onmessage = ev => {
+      const msg = ev.data;
+      if (msg.type === "ready") {
+        notifyAndroid("onEngineReady");
+      } else if (msg.type === "loaded") {
+        loadedFiles.add(msg.file);
+        notifyAndroid("onModelLoaded", msg.file, msg.ms || 0);
+      } else if (msg.type === "started") {
+        notifyAndroid("onSessionStarted", msg.file);
+      } else if (msg.type === "events") {
+        notifyAndroid("onEvents", JSON.stringify(msg.ev));
+      } else if (msg.type === "stopped") {
+        notifyAndroid("onSessionStopped");
+      } else if (msg.type === "error") {
+        notifyAndroid("onEngineError", msg.text || "Unknown worker error");
+      }
+    };
+    const transfers = [wasm, vad];
+    if (para) transfers.push(para);
+    worker.postMessage({ type: "init", wasm, vad, para }, transfers);
+  } catch (err) {
+    notifyAndroid("onEngineError", String(err && err.message ? err.message : err));
+  }
+}
+
+window.tinyAsrLoadModel = async function(fileName) {
+  try {
+    if (!worker) throw new Error("Engine not initialized");
+    if (loadedFiles.has(fileName)) {
+      notifyAndroid("onModelLoaded", fileName, 0);
+      return;
+    }
+    const buf = await fetchBuf(MODEL_BASE + encodeURIComponent(fileName));
+    worker.postMessage({ type: "model", file: fileName, buf }, [buf]);
+  } catch (err) {
+    notifyAndroid("onEngineError", String(err && err.message ? err.message : err));
+  }
+};
+
+window.tinyAsrStartSession = function(fileName, langsCsv, startLang) {
+  if (!worker) {
+    notifyAndroid("onEngineError", "Engine not initialized");
+    return;
+  }
+  worker.postMessage({
+    type: "start",
+    file: fileName,
+    langs: langsCsv || "",
+    start: startLang || ""
+  });
+};
+
+window.tinyAsrPushPcmBase64 = function(b64) {
+  if (!worker) return;
+  const bin = atob(b64);
+  const len = bin.length;
+  const bytes = new Uint8Array(len);
+  for (let i = 0; i < len; i++) bytes[i] = bin.charCodeAt(i);
+  const view = new Int16Array(bytes.buffer);
+  const floats = new Float32Array(view.length);
+  for (let i = 0; i < view.length; i++) floats[i] = view[i] / 32768.0;
+  worker.postMessage({ type: "audio", x: floats }, [floats.buffer]);
+};
+
+window.tinyAsrStopSession = function() {
+  if (!worker) return;
+  worker.postMessage({ type: "stop" });
+};
+
+boot();
+</script>
+</body>
+</html>

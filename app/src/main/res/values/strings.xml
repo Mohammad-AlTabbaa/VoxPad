@@ -1,0 +1,48 @@
+<resources>
+    <string name="app_name">VoxPad</string>
+    <string name="ime_name">VoxPad Voice Keyboard</string>
+    <string name="subtype_generic">%s</string>
+    <string name="subtype_en_us">English (Voice)</string>
+    <string name="subtype_ar">Arabic (Voice)</string>
+    <string name="subtype_fr">French (Voice)</string>
+    <string name="subtype_zh">Chinese (Voice)</string>
+    <string name="subtype_ru">Russian (Voice)</string>
+
+    <string name="nav_setup">Setup &amp; Test</string>
+    <string name="nav_models">Models</string>
+    <string name="nav_settings">Preferences</string>
+
+    <string name="hero_title">Offline Voice Typing</string>
+    <string name="hero_subtitle">Live streaming speech-to-text powered by TinyASR Zipformer models on your device.</string>
+
+    <string name="step_mic_title">Microphone Access</string>
+    <string name="step_mic_desc">Required to capture 16 kHz audio locally for offline voice recognition.</string>
+    <string name="step_ime_title">Enable VoxPad Keyboard</string>
+    <string name="step_ime_desc">Turn on VoxPad in Android System Languages &amp; Input settings.</string>
+    <string name="step_select_title">Select as Active Keyboard</string>
+    <string name="step_select_desc">Switch your active input method to VoxPad to type across all apps.</string>
+    <string name="step_model_title">Download a Language Model</string>
+    <string name="step_model_desc">Download at least one TinyASR pack (~35–48 MB) for offline typing.</string>
+
+    <string name="action_grant">Grant</string>
+    <string name="action_open_settings">Open Settings</string>
+    <string name="action_choose_ime">Switch Keyboard</string>
+    <string name="action_browse_models">Get Models</string>
+    <string name="status_ready">Ready</string>
+
+    <string name="sandbox_title">Live Dictation Sandbox</string>
+    <string name="sandbox_hint">Tap the mic below and speak to test live TinyASR transcription…</string>
+    <string name="sandbox_clear">Clear</string>
+
+    <string name="models_title">TinyASR Language Packs</string>
+    <string name="models_subtitle">All models run 100% offline using int4 Zipformer transducers with built-in punctuation and VAD.</string>
+    <string name="models_import_local">Import .tzf File</string>
+    <string name="models_add_url">Add Custom URL</string>
+
+    <string name="ime_listening">Listening…</string>
+    <string name="ime_loading_model">Loading model…</string>
+    <string name="ime_tap_to_speak">Tap mic to dictate</string>
+    <string name="ime_hold_to_speak">Hold mic to dictate</string>
+    <string name="ime_no_model">Download a model in VoxPad</string>
+    <string name="ime_no_mic_perm">Grant microphone permission in VoxPad</string>
+</resources>

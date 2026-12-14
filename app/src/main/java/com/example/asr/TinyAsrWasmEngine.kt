@@ -1,0 +1,271 @@
+package com.example.asr
+
+import android.annotation.SuppressLint
+import android.content.Context
+import android.os.Handler
+import android.os.Looper
+import android.util.Base64
+import android.webkit.JavascriptInterface
+import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
+import android.webkit.WebSettings
+import android.webkit.WebView
+import android.webkit.WebViewClient
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeout
+import org.json.JSONArray
+import java.io.File
+import java.io.FileInputStream
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+
+data class TinyAsrWord(
+    val text: String,
+    val join: Boolean,
+    val startSec: Double
+)
+
+sealed interface TinyAsrEngineEvent {
+    data class Commit(val words: List<TinyAsrWord>) : TinyAsrEngineEvent
+    data class Replace(val words: List<TinyAsrWord>) : TinyAsrEngineEvent
+    data class Partial(val openWords: List<TinyAsrWord>, val tailWords: List<TinyAsrWord>) : TinyAsrEngineEvent
+    data class LanguageDetected(val lang: String) : TinyAsrEngineEvent
+    data object SessionStarted : TinyAsrEngineEvent
+    data object SessionStopped : TinyAsrEngineEvent
+    data class Error(val message: String) : TinyAsrEngineEvent
+}
+
+class TinyAsrWasmEngine(
+    private val context: Context,
+    private val modelsDir: File
+) {
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private var webView: WebView? = null
+
+    private val _engineReady = MutableStateFlow(false)
+    val engineReady: StateFlow<Boolean> = _engineReady.asStateFlow()
+
+    private val _loadedModels = MutableStateFlow<Set<String>>(emptySet())
+    val loadedModels: StateFlow<Set<String>> = _loadedModels.asStateFlow()
+
+    private val _events = MutableSharedFlow<TinyAsrEngineEvent>(extraBufferCapacity = 64)
+    val events: SharedFlow<TinyAsrEngineEvent> = _events.asSharedFlow()
+
+    private val readyDeferred = CompletableDeferred<Unit>()
+    private val loadMutex = Mutex()
+    private val pendingModelLoads = mutableMapOf<String, CompletableDeferred<Unit>>()
+
+    init {
+        mainHandler.post { initWebView() }
+    }
+
+    @SuppressLint("SetJavaScriptEnabled")
+    private fun initWebView() {
+        if (webView != null) return
+        val wv = WebView(context.applicationContext).apply {
+            settings.javaScriptEnabled = true
+            settings.domStorageEnabled = true
+            settings.allowFileAccess = false
+            settings.allowContentAccess = false
+            settings.cacheMode = WebSettings.LOAD_NO_CACHE
+            addJavascriptInterface(JsBridge(), "AndroidBridge")
+            webViewClient = object : WebViewClient() {
+                override fun shouldInterceptRequest(
+                    view: WebView?,
+                    request: WebResourceRequest?
+                ): WebResourceResponse? {
+                    val uri = request?.url ?: return null
+                    if (uri.host != "appassets.androidplatform.net") return null
+                    val path = uri.path ?: return null
+                    return when {
+                        path.startsWith("/assets/") -> serveAsset(path.removePrefix("/assets/"))
+                        path.startsWith("/models/") -> serveModel(path.removePrefix("/models/"))
+                        else -> null
+                    }
+                }
+            }
+            loadUrl("https://appassets.androidplatform.net/assets/tinyasr/bridge.html")
+        }
+        webView = wv
+    }
+
+    private fun serveAsset(assetPath: String): WebResourceResponse? {
+        return runCatching {
+            val stream = context.assets.open(assetPath)
+            val mime = when {
+                assetPath.endsWith(".html") -> "text/html"
+                assetPath.endsWith(".js") -> "application/javascript"
+                assetPath.endsWith(".wasm") -> "application/wasm"
+                else -> "application/octet-stream"
+            }
+            WebResourceResponse(
+                mime,
+                if (mime == "text/html") "utf-8" else null,
+                200,
+                "OK",
+                mapOf("Access-Control-Allow-Origin" to "*"),
+                stream
+            )
+        }.getOrNull()
+    }
+
+    private fun serveModel(encodedName: String): WebResourceResponse? {
+        val fileName = android.net.Uri.decode(encodedName)
+        if (fileName.contains("..") || fileName.contains("/")) return null
+        val file = File(modelsDir, fileName)
+        if (!file.exists()) return null
+        return runCatching {
+            WebResourceResponse(
+                "application/octet-stream",
+                null,
+                200,
+                "OK",
+                mapOf("Access-Control-Allow-Origin" to "*"),
+                FileInputStream(file)
+            )
+        }.getOrNull()
+    }
+
+    suspend fun ensureModelLoaded(fileName: String): Result<Unit> = loadMutex.withLock {
+        runCatching {
+            withTimeout(25_000L) { readyDeferred.await() }
+            if (_loadedModels.value.contains(fileName)) return@runCatching
+            val deferred = CompletableDeferred<Unit>()
+            pendingModelLoads[fileName] = deferred
+            withContext(Dispatchers.Main) {
+                val safeName = quoteJs(fileName)
+                webView?.evaluateJavascript("window.tinyAsrLoadModel($safeName);", null)
+            }
+            withTimeout(60_000L) { deferred.await() }
+        }.also {
+            pendingModelLoads.remove(fileName)
+        }
+    }
+
+    fun startSession(fileName: String, langsCsv: String, startLang: String) {
+        mainHandler.post {
+            val f = quoteJs(fileName)
+            val l = quoteJs(langsCsv)
+            val s = quoteJs(startLang)
+            webView?.evaluateJavascript("window.tinyAsrStartSession($f, $l, $s);", null)
+        }
+    }
+
+    fun pushPcm16(samples: ShortArray, count: Int) {
+        if (count <= 0) return
+        val bb = ByteBuffer.allocate(count * 2).order(ByteOrder.LITTLE_ENDIAN)
+        for (i in 0 until count) {
+            bb.putShort(samples[i])
+        }
+        val b64 = Base64.encodeToString(bb.array(), Base64.NO_WRAP)
+        mainHandler.post {
+            webView?.evaluateJavascript("window.tinyAsrPushPcmBase64('$b64');", null)
+        }
+    }
+
+    fun stopSession() {
+        mainHandler.post {
+            webView?.evaluateJavascript("window.tinyAsrStopSession();", null)
+        }
+    }
+
+    private fun quoteJs(value: String): String {
+        val escaped = value
+            .replace("\\", "\\\\")
+            .replace("\"", "\\\"")
+            .replace("\n", "\\n")
+        return "\"$escaped\""
+    }
+
+    private inner class JsBridge {
+        @JavascriptInterface
+        fun onEngineReady() {
+            _engineReady.value = true
+            readyDeferred.complete(Unit)
+        }
+
+        @JavascriptInterface
+        fun onModelLoaded(fileName: String, elapsedMs: Int) {
+            _loadedModels.value = _loadedModels.value + fileName
+            pendingModelLoads.remove(fileName)?.complete(Unit)
+        }
+
+        @JavascriptInterface
+        fun onSessionStarted(fileName: String) {
+            _events.tryEmit(TinyAsrEngineEvent.SessionStarted)
+        }
+
+        @JavascriptInterface
+        fun onSessionStopped() {
+            _events.tryEmit(TinyAsrEngineEvent.SessionStopped)
+        }
+
+        @JavascriptInterface
+        fun onEngineError(message: String) {
+            pendingModelLoads.values.forEach {
+                it.completeExceptionally(IllegalStateException(message))
+            }
+            pendingModelLoads.clear()
+            _events.tryEmit(TinyAsrEngineEvent.Error(message))
+        }
+
+        @JavascriptInterface
+        fun onEvents(json: String) {
+            runCatching {
+                val arr = JSONArray(json)
+                for (i in 0 until arr.length()) {
+                    val obj = arr.getJSONObject(i)
+                    when (obj.optString("type")) {
+                        "commit" -> {
+                            val words = parseWords(obj.optJSONArray("words"))
+                            if (words.isNotEmpty()) {
+                                _events.tryEmit(TinyAsrEngineEvent.Commit(words))
+                            }
+                        }
+                        "replace" -> {
+                            val words = parseWords(obj.optJSONArray("words"))
+                            _events.tryEmit(TinyAsrEngineEvent.Replace(words))
+                        }
+                        "partial" -> {
+                            val open = parseWords(obj.optJSONArray("open"))
+                            val tail = parseWords(obj.optJSONArray("tail"))
+                            _events.tryEmit(TinyAsrEngineEvent.Partial(open, tail))
+                        }
+                        "language" -> {
+                            val lang = obj.optString("lang")
+                            if (lang.isNotEmpty()) {
+                                _events.tryEmit(TinyAsrEngineEvent.LanguageDetected(lang))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        private fun parseWords(arr: JSONArray?): List<TinyAsrWord> {
+            if (arr == null) return emptyList()
+            return buildList(arr.length()) {
+                for (i in 0 until arr.length()) {
+                    val w = arr.optJSONObject(i) ?: continue
+                    add(
+                        TinyAsrWord(
+                            text = w.optString("text", ""),
+                            join = w.optBoolean("join", false),
+                            startSec = w.optDouble("start", 0.0)
+                        )
+                    )
+                }
+            }
+        }
+    }
+}

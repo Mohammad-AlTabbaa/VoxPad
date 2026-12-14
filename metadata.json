@@ -1,0 +1,6 @@
+{
+  "name": "VoxPad",
+  "description": "Offline multilingual voice-first Android keyboard powered by TinyASR models with live streaming dictation.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
