@@ -245,8 +245,16 @@ private fun VoxPadRootApp(viewModel: VoxPadViewModel) {
 
                     VoxPadTab.Preferences -> SettingsScreen(
                         preferences = prefs,
+                        allPacks = allPacks,
                         installStates = installStates,
                         engineReady = engineReady,
+                        onSelectSwitchSlotA = { modelId, langCode ->
+                            viewModel.setSwitchSlotA(modelId, langCode)
+                        },
+                        onSelectSwitchSlotB = { modelId, langCode ->
+                            viewModel.setSwitchSlotB(modelId, langCode)
+                        },
+                        onKeyboardHeightScaleChange = { viewModel.setKeyboardHeightScale(it) },
                         onAutoPunctuationChange = { viewModel.setAutoPunctuation(it) },
                         onAutoCapitalizeChange = { viewModel.setAutoCapitalize(it) },
                         onHapticsChange = { viewModel.setHapticsEnabled(it) },

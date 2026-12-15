@@ -3,6 +3,8 @@ package com.example.ui.screens
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -10,27 +12,50 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.SwapHoriz
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ElevatedCard
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.Slider
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.example.data.LanguageVariant
 import com.example.data.ModelInstallState
+import com.example.data.TinyAsrModelPack
 import com.example.data.UserPreferences
+import kotlin.math.abs
+import kotlin.math.roundToInt
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun SettingsScreen(
     preferences: UserPreferences,
+    allPacks: List<TinyAsrModelPack>,
     installStates: Map<String, ModelInstallState>,
     engineReady: Boolean,
+    onSelectSwitchSlotA: (modelId: String, langCode: String) -> Unit,
+    onSelectSwitchSlotB: (modelId: String, langCode: String) -> Unit,
+    onKeyboardHeightScaleChange: (Float) -> Unit,
     onAutoPunctuationChange: (Boolean) -> Unit,
     onAutoCapitalizeChange: (Boolean) -> Unit,
     onHapticsChange: (Boolean) -> Unit,
@@ -40,6 +65,20 @@ fun SettingsScreen(
 ) {
     val downloadedModels = installStates.values.filterIsInstance<ModelInstallState.Downloaded>()
     val totalDiskBytes = downloadedModels.sumOf { it.sizeBytes }
+
+    val downloadedChoices: List<Pair<TinyAsrModelPack, LanguageVariant>> = remember(allPacks, installStates) {
+        allPacks
+            .filter { installStates[it.id] is ModelInstallState.Downloaded }
+            .flatMap { pack -> pack.variants.map { variant -> pack to variant } }
+    }
+
+    val slotALabel = downloadedChoices.firstOrNull { (p, v) ->
+        p.id == preferences.switchSlotAModelId && v.code == preferences.switchSlotALangCode
+    }?.second?.label ?: preferences.switchSlotALangCode
+
+    val slotBLabel = downloadedChoices.firstOrNull { (p, v) ->
+        p.id == preferences.switchSlotBModelId && v.code == preferences.switchSlotBLangCode
+    }?.second?.label ?: preferences.switchSlotBLangCode
 
     Box(
         modifier = modifier.fillMaxSize(),
@@ -57,6 +96,129 @@ fun SettingsScreen(
                     text = "Keyboard Preferences",
                     style = MaterialTheme.typography.headlineMedium
                 )
+            }
+
+            // Dual-Dialect Quick Switch Pair Card
+            item {
+                ElevatedCard(
+                    shape = RoundedCornerShape(20.dp),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(16.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.SwapHoriz,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.primary
+                            )
+                            Text(
+                                text = "Quick Language Switch Pair",
+                                style = MaterialTheme.typography.titleMedium
+                            )
+                        }
+                        Text(
+                            text = "Choose which two languages or dialects the keyboard's switch pill toggles between.",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+
+                        if (downloadedChoices.isEmpty()) {
+                            Text(
+                                text = "Download at least one TinyASR pack in the Models tab to pick switch dialects.",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        } else {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(10.dp)
+                            ) {
+                                DialectSlotPicker(
+                                    slotTitle = "Dialect A",
+                                    currentLabel = slotALabel,
+                                    choices = downloadedChoices,
+                                    testTag = "slot_a_picker",
+                                    onSelect = onSelectSwitchSlotA,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                DialectSlotPicker(
+                                    slotTitle = "Dialect B",
+                                    currentLabel = slotBLabel,
+                                    choices = downloadedChoices,
+                                    testTag = "slot_b_picker",
+                                    onSelect = onSelectSwitchSlotB,
+                                    modifier = Modifier.weight(1f)
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Adjustable Keyboard Size Card
+            item {
+                ElevatedCard(
+                    shape = RoundedCornerShape(20.dp),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(16.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = "Keyboard Height",
+                                style = MaterialTheme.typography.titleMedium
+                            )
+                            Text(
+                                text = "${(preferences.keyboardHeightScale * 100).roundToInt()}%",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.primary
+                            )
+                        }
+
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            val presets = listOf(
+                                "Compact" to 0.82f,
+                                "Standard" to 1.0f,
+                                "Tall" to 1.22f
+                            )
+                            presets.forEach { (label, scale) ->
+                                FilterChip(
+                                    selected = abs(preferences.keyboardHeightScale - scale) < 0.04f,
+                                    onClick = { onKeyboardHeightScaleChange(scale) },
+                                    label = { Text(label) },
+                                    modifier = Modifier.testTag("height_preset_${label.lowercase()}")
+                                )
+                            }
+                        }
+
+                        Slider(
+                            value = preferences.keyboardHeightScale,
+                            onValueChange = onKeyboardHeightScaleChange,
+                            valueRange = 0.75f..1.35f,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("keyboard_height_slider")
+                        )
+                    }
+                }
             }
 
             item {
@@ -129,7 +291,7 @@ fun SettingsScreen(
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
                         Text(
-                            text = "Engine Status: ${if (engineReady) "Initialized" else "Starting…"}",
+                            text = "Engine Status: ${if (engineReady) "Initialized" else "On-demand ready"}",
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.primary
                         )
@@ -167,6 +329,66 @@ fun SettingsScreen(
             }
 
             item { Spacer(modifier = Modifier.height(12.dp)) }
+        }
+    }
+}
+
+@Composable
+private fun DialectSlotPicker(
+    slotTitle: String,
+    currentLabel: String,
+    choices: List<Pair<TinyAsrModelPack, LanguageVariant>>,
+    testTag: String,
+    onSelect: (modelId: String, langCode: String) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    var expanded by remember { mutableStateOf(false) }
+
+    Column(
+        modifier = modifier,
+        verticalArrangement = Arrangement.spacedBy(4.dp)
+    ) {
+        Text(
+            text = slotTitle,
+            style = MaterialTheme.typography.labelMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
+        Box {
+            OutlinedButton(
+                onClick = { expanded = true },
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag(testTag)
+            ) {
+                Text(
+                    text = currentLabel,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+            DropdownMenu(
+                expanded = expanded,
+                onDismissRequest = { expanded = false }
+            ) {
+                choices.forEach { (pack, variant) ->
+                    DropdownMenuItem(
+                        text = {
+                            Column {
+                                Text(variant.label, style = MaterialTheme.typography.bodyMedium)
+                                Text(
+                                    pack.displayName,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        },
+                        onClick = {
+                            expanded = false
+                            onSelect(pack.id, variant.code)
+                        }
+                    )
+                }
+            }
         }
     }
 }

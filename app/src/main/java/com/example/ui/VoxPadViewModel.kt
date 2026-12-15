@@ -79,6 +79,15 @@ class VoxPadViewModel(application: Application) : AndroidViewModel(application) 
                             composing = ""
                         )
                     }
+                    is TranscriptAction.ReplaceCommittedSegment -> {
+                        val existing = _sandbox.value.committed
+                        val keepCount = (existing.length - action.previousLength).coerceAtLeast(0)
+                        val updated = existing.take(keepCount) + action.newText
+                        _sandbox.value = SandboxTranscriptState(
+                            committed = updated,
+                            composing = ""
+                        )
+                    }
                     is TranscriptAction.ClearComposing -> {
                         val cur = _sandbox.value
                         if (cur.composing.isNotEmpty()) {
@@ -128,12 +137,30 @@ class VoxPadViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun cycleActiveLanguage() {
-        coordinator.cycleDownloadedLanguage()
+        coordinator.switchBetweenConfiguredDialects()
     }
 
     fun selectActiveLanguage(modelId: String, langCode: String) {
         viewModelScope.launch {
             preferences.setActiveLanguage(modelId, langCode)
+        }
+    }
+
+    fun setSwitchSlotA(modelId: String, langCode: String) {
+        viewModelScope.launch {
+            preferences.setSwitchSlotA(modelId, langCode)
+        }
+    }
+
+    fun setSwitchSlotB(modelId: String, langCode: String) {
+        viewModelScope.launch {
+            preferences.setSwitchSlotB(modelId, langCode)
+        }
+    }
+
+    fun setKeyboardHeightScale(scale: Float) {
+        viewModelScope.launch {
+            preferences.setKeyboardHeightScale(scale)
         }
     }
 

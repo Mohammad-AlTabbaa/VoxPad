@@ -3,6 +3,7 @@ package com.example.ime
 import android.content.Context
 import android.content.Intent
 import android.inputmethodservice.InputMethodService
+import android.os.SystemClock
 import android.view.KeyEvent
 import android.view.View
 import android.view.inputmethod.EditorInfo
@@ -24,6 +25,7 @@ import androidx.savedstate.setViewTreeSavedStateRegistryOwner
 import com.example.MainActivity
 import com.example.VoxPadApp
 import com.example.asr.TranscriptAction
+import com.example.data.ModelInstallState
 import com.example.data.UserPreferences
 import com.example.ui.theme.VoxPadTheme
 import kotlinx.coroutines.CoroutineScope
@@ -69,6 +71,17 @@ class VoiceInputMethodService :
                     is TranscriptAction.CommitText -> {
                         ic.commitText(action.text, 1)
                     }
+                    is TranscriptAction.ReplaceCommittedSegment -> {
+                        ic.beginBatchEdit()
+                        ic.setComposingText("", 1)
+                        if (action.previousLength > 0) {
+                            ic.deleteSurroundingText(action.previousLength, 0)
+                        }
+                        if (action.newText.isNotEmpty()) {
+                            ic.commitText(action.newText, 1)
+                        }
+                        ic.endBatchEdit()
+                    }
                     is TranscriptAction.ClearComposing -> {
                         ic.finishComposingText()
                     }
@@ -95,12 +108,24 @@ class VoiceInputMethodService :
                 val activePack by coordinator.activePack.collectAsState()
                 val activeVariant by coordinator.activeVariant.collectAsState()
                 val canUndo by coordinator.canUndo.collectAsState()
+                val allPacks by app.repository.allPacks.collectAsState()
+                val installStates by app.repository.installStates.collectAsState()
+
+                val downloadedChoices = allPacks
+                    .filter { installStates[it.id] is ModelInstallState.Downloaded }
+                    .flatMap { pack -> pack.variants.map { variant -> pack to variant } }
 
                 VoxPadTheme(dynamicColor = prefs.dynamicColor) {
                     VoiceKeyboardContent(
                         status = status,
                         activePack = activePack,
                         activeVariant = activeVariant,
+                        downloadedChoices = downloadedChoices,
+                        slotAModelId = prefs.switchSlotAModelId,
+                        slotALangCode = prefs.switchSlotALangCode,
+                        slotBModelId = prefs.switchSlotBModelId,
+                        slotBLangCode = prefs.switchSlotBLangCode,
+                        keyboardHeightScale = prefs.keyboardHeightScale,
                         canUndo = canUndo,
                         hapticsEnabled = prefs.hapticsEnabled,
                         pushToTalkMode = prefs.pushToTalkMode,
@@ -117,8 +142,43 @@ class VoiceInputMethodService :
                         onStopPushToTalk = {
                             coordinator.stopDictation(OWNER_IME)
                         },
-                        onCycleLanguage = {
-                            coordinator.cycleDownloadedLanguage()
+                        onSwitchLanguage = {
+                            coordinator.switchBetweenConfiguredDialects()
+                        },
+                        onSetSwitchSlotA = { modelId, langCode ->
+                            serviceScope.launch { app.preferences.setSwitchSlotA(modelId, langCode) }
+                        },
+                        onSetSwitchSlotB = { modelId, langCode ->
+                            serviceScope.launch { app.preferences.setSwitchSlotB(modelId, langCode) }
+                        },
+                        onActivateDialect = { modelId, langCode ->
+                            serviceScope.launch { app.preferences.setActiveLanguage(modelId, langCode) }
+                        },
+                        onCycleHeightPreset = {
+                            val next = when {
+                                prefs.keyboardHeightScale < 0.92f -> 1.0f
+                                prefs.keyboardHeightScale < 1.12f -> 1.22f
+                                else -> 0.82f
+                            }
+                            serviceScope.launch { app.preferences.setKeyboardHeightScale(next) }
+                        },
+                        onCursorLeft = { extendSelection ->
+                            sendCursorKey(KeyEvent.KEYCODE_DPAD_LEFT, extendSelection)
+                        },
+                        onCursorRight = { extendSelection ->
+                            sendCursorKey(KeyEvent.KEYCODE_DPAD_RIGHT, extendSelection)
+                        },
+                        onSelectAll = {
+                            currentInputConnection?.performContextMenuAction(android.R.id.selectAll)
+                        },
+                        onCopy = {
+                            currentInputConnection?.performContextMenuAction(android.R.id.copy)
+                        },
+                        onPaste = {
+                            currentInputConnection?.performContextMenuAction(android.R.id.paste)
+                        },
+                        onDeleteWord = {
+                            deletePreviousWord()
                         },
                         onBackspace = {
                             val ic = currentInputConnection ?: return@VoiceKeyboardContent
@@ -180,6 +240,32 @@ class VoiceInputMethodService :
                     )
                 }
             }
+        }
+    }
+
+    private fun sendCursorKey(keyCode: Int, extendSelection: Boolean) {
+        val ic = currentInputConnection ?: return
+        val now = SystemClock.uptimeMillis()
+        val meta = if (extendSelection) KeyEvent.META_SHIFT_ON or KeyEvent.META_SHIFT_LEFT_ON else 0
+        ic.sendKeyEvent(KeyEvent(now, now, KeyEvent.ACTION_DOWN, keyCode, 0, meta))
+        ic.sendKeyEvent(KeyEvent(now, now, KeyEvent.ACTION_UP, keyCode, 0, meta))
+    }
+
+    private fun deletePreviousWord() {
+        val ic = currentInputConnection ?: return
+        val selected = ic.getSelectedText(0)
+        if (!selected.isNullOrEmpty()) {
+            ic.commitText("", 1)
+            return
+        }
+        val before = ic.getTextBeforeCursor(64, 0)?.toString() ?: return
+        if (before.isEmpty()) return
+        var i = before.length
+        while (i > 0 && before[i - 1].isWhitespace()) i--
+        while (i > 0 && !before[i - 1].isWhitespace()) i--
+        val count = before.length - i
+        if (count > 0) {
+            ic.deleteSurroundingText(count, 0)
         }
     }
 

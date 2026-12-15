@@ -16,6 +16,11 @@ const BEAM = 1;
 let S = 0, M = 0;
 let MEM = null;
 let vad = null, para = null;
+let currentFile = "";
+let currentLangs = "";
+let currentStart = "";
+let sessionSamples = 0;
+const ROLLOVER_SAMPLES = 16000 * 14; // Keep re-decode buffer bounded (~14s) for constant O(1) latency
 
 const mem = () => new Uint8Array(MEM.buffer);
 function put(b) { const p = x.tinyasr_alloc(b.length); mem().set(b, p); return [p, b.length]; }
@@ -55,12 +60,27 @@ function loadModel(file, buf) {
   models[file] = m;
 }
 
+function openSession() {
+  M = models[currentFile];
+  if (!M) throw new Error("Model not loaded: " + currentFile);
+  const l = cstr(currentLangs);
+  const s0 = currentStart ? cstr(currentStart) : null;
+  S = x.tinyasr_session_new(M, l[0], s0 ? s0[0] : 0, x.tinyasr_clock(), BEAM, 0);
+  free(l);
+  if (s0) free(s0);
+  sessionSamples = 0;
+}
+
 function stopSession() {
   if (!S) return;
   const raw = str(x.tinyasr_session_finish(S));
-  if (raw) postMessage({ type: "events", ev: JSON.parse(raw) });
+  if (raw) {
+    const parsed = JSON.parse(raw);
+    if (parsed && parsed.length) postMessage({ type: "events", ev: parsed });
+  }
   x.tinyasr_session_free(S);
   S = 0;
+  sessionSamples = 0;
 }
 
 onmessage = ev => {
@@ -79,28 +99,37 @@ onmessage = ev => {
       postMessage({ type: "loaded", file: m.file, ms: Math.round(performance.now() - t) });
     } else if (m.type === "start") {
       stopSession();
-      M = models[m.file];
-      if (!M) throw new Error("Model not loaded: " + m.file);
-      const l = cstr(m.langs);
-      const s0 = m.start ? cstr(m.start) : null;
-      S = x.tinyasr_session_new(M, l[0], s0 ? s0[0] : 0, x.tinyasr_clock(), BEAM, 0);
-      free(l);
-      if (s0) free(s0);
+      currentFile = m.file;
+      currentLangs = m.langs || "";
+      currentStart = m.start || "";
+      openSession();
       postMessage({ type: "started", file: m.file });
     } else if (m.type === "audio") {
       if (S) {
+        sessionSamples += m.x.length;
         const raw = str(withPcm(m.x, p => x.tinyasr_session_push(S, p, m.x.length)));
         if (raw) {
           const parsed = JSON.parse(raw);
-          if (parsed && parsed.length) postMessage({ type: "events", ev: parsed });
+          if (parsed && parsed.length) {
+            postMessage({ type: "events", ev: parsed });
+            const hasCommit = parsed.some(e => e.type === "commit");
+            if (hasCommit && sessionSamples >= ROLLOVER_SAMPLES) {
+              x.tinyasr_session_free(S);
+              S = 0;
+              openSession();
+              postMessage({ type: "segment_rollover" });
+            }
+          }
         }
       }
+      postMessage({ type: "audio_ack" });
     } else if (m.type === "stop") {
       stopSession();
       postMessage({ type: "stopped" });
     }
   } catch (err) {
     postMessage({ type: "error", text: String(err && err.stack ? err.stack : err) });
+    postMessage({ type: "audio_ack" });
   }
 };
 `;
@@ -108,10 +137,39 @@ onmessage = ev => {
 let worker = null;
 const loadedFiles = new Set();
 
+// Coalescing audio buffer with strict 1-in-flight backpressure so Web Worker never queues up
+let workerBusy = false;
+let pendingFloatChunks = [];
+let pendingSampleCount = 0;
+const MAX_PENDING_SAMPLES = 16000 * 3; // Cap backlog at 3s max
+
 function notifyAndroid(method, ...args) {
   if (window.AndroidBridge && typeof window.AndroidBridge[method] === "function") {
     window.AndroidBridge[method](...args);
   }
+}
+
+function clearPendingAudio() {
+  pendingFloatChunks = [];
+  pendingSampleCount = 0;
+}
+
+function flushNextAudioBatch() {
+  if (!worker || workerBusy || pendingSampleCount === 0) return;
+  let merged;
+  if (pendingFloatChunks.length === 1) {
+    merged = pendingFloatChunks[0];
+  } else {
+    merged = new Float32Array(pendingSampleCount);
+    let offset = 0;
+    for (let i = 0; i < pendingFloatChunks.length; i++) {
+      merged.set(pendingFloatChunks[i], offset);
+      offset += pendingFloatChunks[i].length;
+    }
+  }
+  clearPendingAudio();
+  workerBusy = true;
+  worker.postMessage({ type: "audio", x: merged }, [merged.buffer]);
 }
 
 async function fetchBuf(url) {
@@ -146,12 +204,22 @@ async function boot() {
         loadedFiles.add(msg.file);
         notifyAndroid("onModelLoaded", msg.file, msg.ms || 0);
       } else if (msg.type === "started") {
+        workerBusy = false;
+        flushNextAudioBatch();
         notifyAndroid("onSessionStarted", msg.file);
       } else if (msg.type === "events") {
         notifyAndroid("onEvents", JSON.stringify(msg.ev));
+      } else if (msg.type === "segment_rollover") {
+        notifyAndroid("onSegmentRollover");
+      } else if (msg.type === "audio_ack") {
+        workerBusy = false;
+        flushNextAudioBatch();
       } else if (msg.type === "stopped") {
+        workerBusy = false;
+        clearPendingAudio();
         notifyAndroid("onSessionStopped");
       } else if (msg.type === "error") {
+        workerBusy = false;
         notifyAndroid("onEngineError", msg.text || "Unknown worker error");
       }
     };
@@ -182,6 +250,8 @@ window.tinyAsrStartSession = function(fileName, langsCsv, startLang) {
     notifyAndroid("onEngineError", "Engine not initialized");
     return;
   }
+  clearPendingAudio();
+  workerBusy = false;
   worker.postMessage({
     type: "start",
     file: fileName,
@@ -199,11 +269,20 @@ window.tinyAsrPushPcmBase64 = function(b64) {
   const view = new Int16Array(bytes.buffer);
   const floats = new Float32Array(view.length);
   for (let i = 0; i < view.length; i++) floats[i] = view[i] / 32768.0;
-  worker.postMessage({ type: "audio", x: floats }, [floats.buffer]);
+
+  // Drop oldest chunks if backlog exceeds cap, keeping latest speech responsive
+  while (pendingSampleCount + floats.length > MAX_PENDING_SAMPLES && pendingFloatChunks.length > 0) {
+    const dropped = pendingFloatChunks.shift();
+    pendingSampleCount -= dropped.length;
+  }
+  pendingFloatChunks.push(floats);
+  pendingSampleCount += floats.length;
+  flushNextAudioBatch();
 };
 
 window.tinyAsrStopSession = function() {
   if (!worker) return;
+  flushNextAudioBatch();
   worker.postMessage({ type: "stop" });
 };
 

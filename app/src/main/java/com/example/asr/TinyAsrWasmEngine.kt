@@ -42,6 +42,7 @@ sealed interface TinyAsrEngineEvent {
     data class Replace(val words: List<TinyAsrWord>) : TinyAsrEngineEvent
     data class Partial(val openWords: List<TinyAsrWord>, val tailWords: List<TinyAsrWord>) : TinyAsrEngineEvent
     data class LanguageDetected(val lang: String) : TinyAsrEngineEvent
+    data object SegmentRollover : TinyAsrEngineEvent
     data object SessionStarted : TinyAsrEngineEvent
     data object SessionStopped : TinyAsrEngineEvent
     data class Error(val message: String) : TinyAsrEngineEvent
@@ -67,6 +68,11 @@ class TinyAsrWasmEngine(
     private var readyDeferred = CompletableDeferred<Unit>()
     private val loadMutex = Mutex()
     private val pendingModelLoads = mutableMapOf<String, CompletableDeferred<Unit>>()
+
+    // Coalesces rapid PCM frames on the Kotlin side if mainHandler is momentarily busy
+    private val pcmLock = Any()
+    private val pcmQueue = ArrayDeque<ShortArray>()
+    private var flushScheduled = false
 
     fun warmUp() {
         mainHandler.post { initWebView() }
@@ -182,6 +188,10 @@ class TinyAsrWasmEngine(
     }
 
     fun startSession(fileName: String, langsCsv: String, startLang: String) {
+        synchronized(pcmLock) {
+            pcmQueue.clear()
+            flushScheduled = false
+        }
         mainHandler.post {
             val f = quoteJs(fileName)
             val l = quoteJs(langsCsv)
@@ -192,18 +202,49 @@ class TinyAsrWasmEngine(
 
     fun pushPcm16(samples: ShortArray, count: Int) {
         if (count <= 0) return
-        val bb = ByteBuffer.allocate(count * 2).order(ByteOrder.LITTLE_ENDIAN)
-        for (i in 0 until count) {
-            bb.putShort(samples[i])
+        val copy = samples.copyOf(count)
+        var shouldPost = false
+        synchronized(pcmLock) {
+            while (pcmQueue.size >= 16) {
+                pcmQueue.removeFirst()
+            }
+            pcmQueue.addLast(copy)
+            if (!flushScheduled) {
+                flushScheduled = true
+                shouldPost = true
+            }
+        }
+        if (shouldPost) {
+            mainHandler.post { flushPcmToJs() }
+        }
+    }
+
+    private fun flushPcmToJs() {
+        val batches = mutableListOf<ShortArray>()
+        var totalSamples = 0
+        synchronized(pcmLock) {
+            while (pcmQueue.isNotEmpty()) {
+                val item = pcmQueue.removeFirst()
+                batches.add(item)
+                totalSamples += item.size
+            }
+            flushScheduled = false
+        }
+        if (totalSamples == 0) return
+
+        val bb = ByteBuffer.allocate(totalSamples * 2).order(ByteOrder.LITTLE_ENDIAN)
+        for (chunk in batches) {
+            for (s in chunk) {
+                bb.putShort(s)
+            }
         }
         val b64 = Base64.encodeToString(bb.array(), Base64.NO_WRAP)
-        mainHandler.post {
-            webView?.evaluateJavascript("window.tinyAsrPushPcmBase64('$b64');", null)
-        }
+        webView?.evaluateJavascript("window.tinyAsrPushPcmBase64('$b64');", null)
     }
 
     fun stopSession() {
         mainHandler.post {
+            flushPcmToJs()
             webView?.evaluateJavascript("window.tinyAsrStopSession();", null)
         }
     }
@@ -232,6 +273,11 @@ class TinyAsrWasmEngine(
         @JavascriptInterface
         fun onSessionStarted(fileName: String) {
             _events.tryEmit(TinyAsrEngineEvent.SessionStarted)
+        }
+
+        @JavascriptInterface
+        fun onSegmentRollover() {
+            _events.tryEmit(TinyAsrEngineEvent.SegmentRollover)
         }
 
         @JavascriptInterface

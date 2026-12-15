@@ -138,6 +138,18 @@ class ModelCatalogRepository(
                 if (!activeDownloaded) {
                     preferences.setActiveLanguage(pack.id, pack.defaultVariant.code)
                 }
+                val slotADownloaded = _installStates.value[prefs.switchSlotAModelId] is ModelInstallState.Downloaded
+                val slotBDownloaded = _installStates.value[prefs.switchSlotBModelId] is ModelInstallState.Downloaded
+                if (!slotADownloaded) {
+                    preferences.setSwitchSlotA(pack.id, pack.defaultVariant.code)
+                } else if (!slotBDownloaded && (prefs.switchSlotAModelId != pack.id || pack.variants.size > 1)) {
+                    val secondCode = if (prefs.switchSlotAModelId == pack.id && pack.variants.size > 1) {
+                        pack.variants[1].code
+                    } else {
+                        pack.defaultVariant.code
+                    }
+                    preferences.setSwitchSlotB(pack.id, secondCode)
+                }
             } catch (e: CancellationException) {
                 tempFile.delete()
                 _installStates.update { it + (pack.id to ModelInstallState.NotDownloaded) }

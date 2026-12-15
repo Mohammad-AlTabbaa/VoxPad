@@ -28,7 +28,69 @@ sealed interface DictationStatus {
 sealed interface TranscriptAction {
     data class SetComposing(val text: String) : TranscriptAction
     data class CommitText(val text: String) : TranscriptAction
+    data class ReplaceCommittedSegment(val previousLength: Int, val newText: String) : TranscriptAction
     data class ClearComposing(val dummy: Boolean = true) : TranscriptAction
+}
+
+/**
+ * Pure helper for formatting TinyASR word tokens and deduplicating segment commits/replacements.
+ */
+internal object TranscriptDeduplicator {
+    fun formatWords(
+        words: List<TinyAsrWord>,
+        needsLeadingSpace: Boolean,
+        autoPunctuation: Boolean,
+        autoCapitalize: Boolean
+    ): String {
+        if (words.isEmpty()) return ""
+        val sb = StringBuilder()
+        var first = true
+        for (w in words) {
+            val token = w.text
+            if (token.isEmpty()) continue
+            if (!autoPunctuation && token.all { it in ".,!?;:،؛。？！" }) {
+                continue
+            }
+            if (token == "\n" || token == "\n\n") {
+                sb.append(token)
+                first = true
+                continue
+            }
+            val shouldSpace = if (first) {
+                needsLeadingSpace && !w.join
+            } else {
+                !w.join
+            }
+            if (shouldSpace) sb.append(' ')
+            sb.append(token)
+            first = false
+        }
+        var out = sb.toString()
+        if (!autoCapitalize && out.isNotEmpty()) {
+            val trimmedIdx = out.indexOfFirst { !it.isWhitespace() }
+            if (trimmedIdx >= 0 && out[trimmedIdx].isUpperCase()) {
+                out = out.substring(0, trimmedIdx) +
+                    out[trimmedIdx].lowercaseChar() +
+                    out.substring(trimmedIdx + 1)
+            }
+        }
+        return out
+    }
+
+    /**
+     * Given the text already committed in the current WASM segment and a newly arrived
+     * Commit delta, avoids re-emitting duplicate trailing sentences if TinyASR re-emits
+     * the tail of the previous phrase.
+     */
+    fun filterDuplicateCommit(alreadyCommitted: String, incoming: String): String {
+        if (incoming.isEmpty()) return ""
+        val normCommitted = alreadyCommitted.trim()
+        val normIncoming = incoming.trim()
+        if (normCommitted.isNotEmpty() && normCommitted.endsWith(normIncoming)) {
+            return ""
+        }
+        return incoming
+    }
 }
 
 class DictationCoordinator(
@@ -56,9 +118,12 @@ class DictationCoordinator(
 
     private val undoStack = ArrayDeque<Int>()
     private var currentOwnerId: String? = null
-    private var hasCommittedInUtterance = false
     private var autoPunctuation = true
     private var autoCapitalize = true
+
+    // Tracks committed text in the active WASM segment so Replace never duplicates sentences
+    private var segmentCommittedText = StringBuilder()
+    private var hasAnyCommittedText = false
 
     init {
         scope.launch {
@@ -99,9 +164,11 @@ class DictationCoordinator(
             engine.events.collect { event ->
                 when (event) {
                     is TinyAsrEngineEvent.Partial -> {
-                        val combined = formatWords(
+                        val combined = TranscriptDeduplicator.formatWords(
                             words = event.openWords + event.tailWords,
-                            needsLeadingSpace = hasCommittedInUtterance
+                            needsLeadingSpace = hasAnyCommittedText,
+                            autoPunctuation = autoPunctuation,
+                            autoCapitalize = autoCapitalize
                         )
                         val cur = _status.value
                         if (cur is DictationStatus.Listening) {
@@ -109,41 +176,92 @@ class DictationCoordinator(
                         }
                         _actions.tryEmit(TranscriptAction.SetComposing(combined))
                     }
+
                     is TinyAsrEngineEvent.Commit -> {
-                        val text = formatWords(
+                        val rawText = TranscriptDeduplicator.formatWords(
                             words = event.words,
-                            needsLeadingSpace = hasCommittedInUtterance
+                            needsLeadingSpace = hasAnyCommittedText,
+                            autoPunctuation = autoPunctuation,
+                            autoCapitalize = autoCapitalize
+                        )
+                        val text = TranscriptDeduplicator.filterDuplicateCommit(
+                            alreadyCommitted = segmentCommittedText.toString(),
+                            incoming = rawText
                         )
                         if (text.isNotEmpty()) {
-                            hasCommittedInUtterance = true
+                            segmentCommittedText.append(text)
+                            hasAnyCommittedText = true
                             undoStack.addLast(text.length)
                             _canUndo.value = undoStack.isNotEmpty()
                             _actions.tryEmit(TranscriptAction.CommitText(text))
-                            val cur = _status.value
-                            if (cur is DictationStatus.Listening) {
-                                _status.value = cur.copy(partialText = "")
-                            }
+                        } else {
+                            // Clear any leftover composing span even if commit delta was empty
+                            _actions.tryEmit(TranscriptAction.SetComposing(""))
+                        }
+                        val cur = _status.value
+                        if (cur is DictationStatus.Listening) {
+                            _status.value = cur.copy(partialText = "")
                         }
                     }
+
                     is TinyAsrEngineEvent.Replace -> {
-                        val text = formatWords(
+                        // Replace carries the full-context re-decode of the current WASM segment
+                        val hadPriorBeforeSegment = hasAnyCommittedText && segmentCommittedText.isEmpty()
+                        val fullSegmentText = TranscriptDeduplicator.formatWords(
                             words = event.words,
-                            needsLeadingSpace = false
+                            needsLeadingSpace = hadPriorBeforeSegment,
+                            autoPunctuation = autoPunctuation,
+                            autoCapitalize = autoCapitalize
                         )
-                        if (text.isNotEmpty()) {
-                            _actions.tryEmit(TranscriptAction.SetComposing(text))
+                        val previousText = segmentCommittedText.toString()
+                        if (fullSegmentText != previousText) {
+                            val prevLen = previousText.length
+                            if (prevLen > 0 && undoStack.isNotEmpty()) {
+                                // Collapse segment undo entries into the new replacement length
+                                var remaining = prevLen
+                                while (remaining > 0 && undoStack.isNotEmpty()) {
+                                    remaining -= undoStack.removeLast()
+                                }
+                            }
+                            segmentCommittedText = StringBuilder(fullSegmentText)
+                            if (fullSegmentText.isNotEmpty()) {
+                                hasAnyCommittedText = true
+                                undoStack.addLast(fullSegmentText.length)
+                            }
+                            _canUndo.value = undoStack.isNotEmpty()
+                            _actions.tryEmit(
+                                TranscriptAction.ReplaceCommittedSegment(
+                                    previousLength = prevLen,
+                                    newText = fullSegmentText
+                                )
+                            )
+                        } else {
+                            _actions.tryEmit(TranscriptAction.SetComposing(""))
+                        }
+                        val cur = _status.value
+                        if (cur is DictationStatus.Listening) {
+                            _status.value = cur.copy(partialText = "")
                         }
                     }
+
+                    is TinyAsrEngineEvent.SegmentRollover -> {
+                        // A new bounded WASM segment started after a natural pause; reset per-segment tracking
+                        segmentCommittedText = StringBuilder()
+                    }
+
                     is TinyAsrEngineEvent.SessionStopped -> {
                         _actions.tryEmit(TranscriptAction.ClearComposing())
+                        segmentCommittedText = StringBuilder()
                         if (_status.value !is DictationStatus.Error) {
                             _status.value = DictationStatus.Idle
                         }
                     }
+
                     is TinyAsrEngineEvent.Error -> {
                         audioCapture.stop()
                         _status.value = DictationStatus.Error(event.message)
                     }
+
                     else -> Unit
                 }
             }
@@ -177,7 +295,8 @@ class DictationCoordinator(
         }
 
         currentOwnerId = ownerId
-        hasCommittedInUtterance = false
+        segmentCommittedText = StringBuilder()
+        hasAnyCommittedText = false
         _status.value = DictationStatus.LoadingModel(variant.label)
 
         scope.launch {
@@ -232,55 +351,44 @@ class DictationCoordinator(
 
     fun clearUndoHistory() {
         undoStack.clear()
+        segmentCommittedText = StringBuilder()
+        hasAnyCommittedText = false
         _canUndo.value = false
     }
 
-    fun cycleDownloadedLanguage() {
+    /**
+     * Switches cleanly between the two configured dialect slots (Slot A <-> Slot B)
+     * when both are downloaded, or cycles through downloaded variants if fewer than two are configured.
+     */
+    fun switchBetweenConfiguredDialects() {
         scope.launch {
-            val downloaded = repository.getDownloadedPacks()
-            if (downloaded.isEmpty()) return@launch
-            val flatChoices = downloaded.flatMap { pack ->
-                pack.variants.map { variant -> pack to variant }
-            }
-            val currentPackId = _activePack.value?.id
-            val currentCode = _activeVariant.value?.code
-            val idx = flatChoices.indexOfFirst { (p, v) -> p.id == currentPackId && v.code == currentCode }
-            val next = flatChoices[(idx + 1) % flatChoices.size]
-            preferences.setActiveLanguage(next.first.id, next.second.code)
-        }
-    }
+            val prefs = preferences.preferencesFlow.first()
+            val downloadedPacks = repository.getDownloadedPacks()
+            if (downloadedPacks.isEmpty()) return@launch
 
-    private fun formatWords(words: List<TinyAsrWord>, needsLeadingSpace: Boolean): String {
-        if (words.isEmpty()) return ""
-        val sb = StringBuilder()
-        var first = true
-        for (w in words) {
-            var token = w.text
-            if (token.isEmpty()) continue
-            if (!autoPunctuation && token.all { it in ".,!?;:،؛。？！" }) {
-                continue
+            val downloadedSet = downloadedPacks.flatMap { pack ->
+                pack.variants.map { variant -> pack.id to variant.code }
             }
-            if (token == "\n" || token == "\n\n") {
-                sb.append(token)
-                first = true
-                continue
+
+            val slotA = prefs.switchSlotAModelId to prefs.switchSlotALangCode
+            val slotB = prefs.switchSlotBModelId to prefs.switchSlotBLangCode
+            val hasA = downloadedSet.contains(slotA)
+            val hasB = downloadedSet.contains(slotB)
+
+            val target = when {
+                hasA && hasB && slotA != slotB -> {
+                    val isCurrentlyA =
+                        prefs.activeModelId == slotA.first && prefs.activeLangCode == slotA.second
+                    if (isCurrentlyA) slotB else slotA
+                }
+                else -> {
+                    val idx = downloadedSet.indexOfFirst {
+                        it.first == prefs.activeModelId && it.second == prefs.activeLangCode
+                    }
+                    downloadedSet[(idx + 1) % downloadedSet.size]
+                }
             }
-            val shouldSpace = if (first) {
-                needsLeadingSpace && !w.join
-            } else {
-                !w.join
-            }
-            if (shouldSpace) sb.append(' ')
-            sb.append(token)
-            first = false
+            preferences.setActiveLanguage(target.first, target.second)
         }
-        var out = sb.toString()
-        if (!autoCapitalize && out.isNotEmpty()) {
-            val trimmedIdx = out.indexOfFirst { !it.isWhitespace() }
-            if (trimmedIdx >= 0 && out[trimmedIdx].isUpperCase()) {
-                out = out.substring(0, trimmedIdx) + out[trimmedIdx].lowercaseChar() + out.substring(trimmedIdx + 1)
-            }
-        }
-        return out
     }
 }

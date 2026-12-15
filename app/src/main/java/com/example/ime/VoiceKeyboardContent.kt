@@ -3,6 +3,7 @@ package com.example.ime
 import android.view.HapticFeedbackConstants
 import android.view.inputmethod.EditorInfo
 import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
@@ -12,7 +13,9 @@ import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.detectTapGestures
@@ -20,6 +23,8 @@ import androidx.compose.foundation.gestures.waitForUpOrCancellation
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
@@ -29,25 +34,32 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.Backspace
+import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowLeft
+import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
 import androidx.compose.material.icons.automirrored.rounded.KeyboardReturn
 import androidx.compose.material.icons.automirrored.rounded.Send
 import androidx.compose.material.icons.automirrored.rounded.Undo
 import androidx.compose.material.icons.rounded.Check
+import androidx.compose.material.icons.rounded.ContentCopy
+import androidx.compose.material.icons.rounded.ContentPaste
+import androidx.compose.material.icons.rounded.Height
+import androidx.compose.material.icons.rounded.HighlightAlt
 import androidx.compose.material.icons.rounded.Language
 import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material.icons.rounded.Search
+import androidx.compose.material.icons.rounded.SelectAll
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.SpaceBar
 import androidx.compose.material.icons.rounded.Stop
-import androidx.compose.material.icons.rounded.Tune
+import androidx.compose.material.icons.rounded.SwapHoriz
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilledTonalIconButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -55,9 +67,13 @@ import androidx.compose.material3.IconButtonDefaults
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -73,6 +89,7 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import com.example.R
 import com.example.asr.DictationStatus
@@ -83,11 +100,18 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlin.math.sin
 
+@OptIn(ExperimentalFoundationApi::class, ExperimentalLayoutApi::class)
 @Composable
 fun VoiceKeyboardContent(
     status: DictationStatus,
     activePack: TinyAsrModelPack?,
     activeVariant: LanguageVariant?,
+    downloadedChoices: List<Pair<TinyAsrModelPack, LanguageVariant>>,
+    slotAModelId: String,
+    slotALangCode: String,
+    slotBModelId: String,
+    slotBLangCode: String,
+    keyboardHeightScale: Float,
     canUndo: Boolean,
     hapticsEnabled: Boolean,
     pushToTalkMode: Boolean,
@@ -96,7 +120,17 @@ fun VoiceKeyboardContent(
     onToggleMic: () -> Unit,
     onStartPushToTalk: () -> Unit,
     onStopPushToTalk: () -> Unit,
-    onCycleLanguage: () -> Unit,
+    onSwitchLanguage: () -> Unit,
+    onSetSwitchSlotA: (modelId: String, langCode: String) -> Unit,
+    onSetSwitchSlotB: (modelId: String, langCode: String) -> Unit,
+    onActivateDialect: (modelId: String, langCode: String) -> Unit,
+    onCycleHeightPreset: () -> Unit,
+    onCursorLeft: (extendSelection: Boolean) -> Unit,
+    onCursorRight: (extendSelection: Boolean) -> Unit,
+    onSelectAll: () -> Unit,
+    onCopy: () -> Unit,
+    onPaste: () -> Unit,
+    onDeleteWord: () -> Unit,
     onBackspace: () -> Unit,
     onSpace: () -> Unit,
     onComma: () -> Unit,
@@ -114,6 +148,24 @@ fun VoiceKeyboardContent(
         }
     }
 
+    var selectMode by remember { mutableStateOf(false) }
+    var showDialectPicker by remember { mutableStateOf(false) }
+    var editingSlotB by remember { mutableStateOf(false) }
+
+    val scale = keyboardHeightScale.coerceIn(0.75f, 1.35f)
+    val waveformHeight = (78f * scale).dp.coerceIn(54.dp, 114.dp)
+    val micSize = (68f * scale).dp.coerceIn(52.dp, 88.dp)
+    val keyHeight = (46f * scale).dp.coerceIn(40.dp, 56.dp)
+    val editRowHeight = (40f * scale).dp.coerceIn(36.dp, 48.dp)
+    val verticalGap = (8f * scale).dp.coerceIn(5.dp, 12.dp)
+
+    val slotALabel = downloadedChoices.firstOrNull { (p, v) ->
+        p.id == slotAModelId && v.code == slotALangCode
+    }?.second?.code?.uppercase()
+    val slotBLabel = downloadedChoices.firstOrNull { (p, v) ->
+        p.id == slotBModelId && v.code == slotBLangCode
+    }?.second?.code?.uppercase()
+
     Surface(
         color = MaterialTheme.colorScheme.surface,
         tonalElevation = 3.dp,
@@ -129,24 +181,31 @@ fun VoiceKeyboardContent(
                 modifier = Modifier
                     .widthIn(max = 600.dp)
                     .fillMaxWidth()
-                    .padding(horizontal = 10.dp, vertical = 8.dp),
-                verticalArrangement = Arrangement.spacedBy(10.dp)
+                    .padding(horizontal = 10.dp, vertical = 6.dp),
+                verticalArrangement = Arrangement.spacedBy(verticalGap)
             ) {
-                // Top utility strip: Language switcher chip + Status + Settings
+                // Top utility strip: Dialect Swap Pill + Status + Height Preset + Settings
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.SpaceBetween
                 ) {
                     Surface(
-                        onClick = {
-                            haptic()
-                            onCycleLanguage()
-                        },
                         shape = RoundedCornerShape(20.dp),
                         color = MaterialTheme.colorScheme.secondaryContainer,
                         modifier = Modifier
                             .minimumInteractiveComponentSize()
+                            .clip(RoundedCornerShape(20.dp))
+                            .combinedClickable(
+                                onClick = {
+                                    haptic()
+                                    onSwitchLanguage()
+                                },
+                                onLongClick = {
+                                    haptic()
+                                    showDialectPicker = !showDialectPicker
+                                }
+                            )
                             .testTag("ime_language_chip")
                     ) {
                         Row(
@@ -155,8 +214,8 @@ fun VoiceKeyboardContent(
                             horizontalArrangement = Arrangement.spacedBy(6.dp)
                         ) {
                             Icon(
-                                imageVector = Icons.Rounded.Tune,
-                                contentDescription = "Switch TinyASR language",
+                                imageVector = Icons.Rounded.SwapHoriz,
+                                contentDescription = "Switch dialect (long press to configure)",
                                 tint = MaterialTheme.colorScheme.onSecondaryContainer,
                                 modifier = Modifier.size(16.dp)
                             )
@@ -167,9 +226,9 @@ fun VoiceKeyboardContent(
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis
                             )
-                            if (activeVariant?.isRtl == true) {
+                            if (slotALabel != null && slotBLabel != null && slotALabel != slotBLabel) {
                                 Text(
-                                    text = "RTL",
+                                    text = "$slotALabel⇄$slotBLabel",
                                     style = MaterialTheme.typography.labelSmall,
                                     color = MaterialTheme.colorScheme.primary
                                 )
@@ -181,23 +240,111 @@ fun VoiceKeyboardContent(
                         status = status,
                         hasMicPermission = hasMicPermission,
                         hasModel = activePack != null,
-                        pushToTalk = pushToTalkMode
+                        pushToTalk = pushToTalkMode,
+                        modifier = Modifier
+                            .weight(1f, fill = false)
+                            .padding(horizontal = 6.dp)
                     )
 
-                    IconButton(
-                        onClick = {
-                            haptic()
-                            onOpenSettings()
-                        },
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        IconButton(
+                            onClick = {
+                                haptic()
+                                onCycleHeightPreset()
+                            },
+                            modifier = Modifier
+                                .minimumInteractiveComponentSize()
+                                .testTag("ime_resize_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Height,
+                                contentDescription = "Adjust keyboard size",
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        IconButton(
+                            onClick = {
+                                haptic()
+                                onOpenSettings()
+                            },
+                            modifier = Modifier
+                                .minimumInteractiveComponentSize()
+                                .testTag("ime_settings_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Settings,
+                                contentDescription = "Open VoxPad settings and model manager",
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+                }
+
+                // Inline Quick Dialect Pair Picker (shown on long-press of language chip)
+                AnimatedVisibility(visible = showDialectPicker && downloadedChoices.isNotEmpty()) {
+                    Surface(
+                        shape = RoundedCornerShape(16.dp),
+                        color = MaterialTheme.colorScheme.surfaceContainerHigh,
                         modifier = Modifier
-                            .minimumInteractiveComponentSize()
-                            .testTag("ime_settings_button")
+                            .fillMaxWidth()
+                            .testTag("ime_dialect_picker_panel")
                     ) {
-                        Icon(
-                            imageVector = Icons.Rounded.Settings,
-                            contentDescription = "Open VoxPad settings and model manager",
-                            tint = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(10.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    FilterChip(
+                                        selected = !editingSlotB,
+                                        onClick = { editingSlotB = false },
+                                        label = { Text("Dialect A: ${slotALabel ?: "—"}") },
+                                        modifier = Modifier.testTag("ime_pick_slot_a")
+                                    )
+                                    FilterChip(
+                                        selected = editingSlotB,
+                                        onClick = { editingSlotB = true },
+                                        label = { Text("Dialect B: ${slotBLabel ?: "—"}") },
+                                        modifier = Modifier.testTag("ime_pick_slot_b")
+                                    )
+                                }
+                                TextButton(onClick = { showDialectPicker = false }) {
+                                    Text("Done")
+                                }
+                            }
+
+                            FlowRow(
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                verticalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
+                                downloadedChoices.forEach { (pack, variant) ->
+                                    val selectedInSlot = if (editingSlotB) {
+                                        pack.id == slotBModelId && variant.code == slotBLangCode
+                                    } else {
+                                        pack.id == slotAModelId && variant.code == slotALangCode
+                                    }
+                                    FilterChip(
+                                        selected = selectedInSlot,
+                                        onClick = {
+                                            haptic()
+                                            if (editingSlotB) {
+                                                onSetSwitchSlotB(pack.id, variant.code)
+                                            } else {
+                                                onSetSwitchSlotA(pack.id, variant.code)
+                                            }
+                                            onActivateDialect(pack.id, variant.code)
+                                        },
+                                        label = { Text(variant.label) }
+                                    )
+                                }
+                            }
+                        }
                     }
                 }
 
@@ -207,6 +354,8 @@ fun VoiceKeyboardContent(
                     hasMicPermission = hasMicPermission,
                     hasModel = activePack != null,
                     pushToTalkMode = pushToTalkMode,
+                    waveformHeight = waveformHeight,
+                    micSize = micSize,
                     onToggleMic = {
                         haptic()
                         onToggleMic()
@@ -216,14 +365,168 @@ fun VoiceKeyboardContent(
                         onStartPushToTalk()
                     },
                     onStopPushToTalk = {
-                        haptic()
                         onStopPushToTalk()
                     },
                     onOpenSettings = onOpenSettings,
                     onDismissError = onDismissError
                 )
 
-                // Bottom Ergonomic Edit Key Dock
+                // Text Edit & Cursor Control Row (directly above the Space bar dock)
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("ime_cursor_edit_row"),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    // Cursor Left (with hold-to-repeat, extends selection if Select is active)
+                    RepeatKeySurface(
+                        height = editRowHeight,
+                        onTrigger = {
+                            haptic()
+                            onCursorLeft(selectMode)
+                        },
+                        modifier = Modifier
+                            .weight(1.1f)
+                            .testTag("ime_cursor_left")
+                    ) {
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Rounded.KeyboardArrowLeft,
+                            contentDescription = "Move cursor left",
+                            modifier = Modifier.size(20.dp)
+                        )
+                    }
+
+                    // Cursor Right (with hold-to-repeat, extends selection if Select is active)
+                    RepeatKeySurface(
+                        height = editRowHeight,
+                        onTrigger = {
+                            haptic()
+                            onCursorRight(selectMode)
+                        },
+                        modifier = Modifier
+                            .weight(1.1f)
+                            .testTag("ime_cursor_right")
+                    ) {
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Rounded.KeyboardArrowRight,
+                            contentDescription = "Move cursor right",
+                            modifier = Modifier.size(20.dp)
+                        )
+                    }
+
+                    // Select Mode Toggle (long-press = Select All)
+                    Surface(
+                        shape = RoundedCornerShape(10.dp),
+                        color = if (selectMode) {
+                            MaterialTheme.colorScheme.primaryContainer
+                        } else {
+                            MaterialTheme.colorScheme.surfaceContainerHigh
+                        },
+                        contentColor = if (selectMode) {
+                            MaterialTheme.colorScheme.onPrimaryContainer
+                        } else {
+                            MaterialTheme.colorScheme.onSurface
+                        },
+                        modifier = Modifier
+                            .weight(1.25f)
+                            .height(editRowHeight)
+                            .clip(RoundedCornerShape(10.dp))
+                            .combinedClickable(
+                                onClick = {
+                                    haptic()
+                                    selectMode = !selectMode
+                                },
+                                onLongClick = {
+                                    haptic()
+                                    selectMode = false
+                                    onSelectAll()
+                                }
+                            )
+                            .testTag("ime_select_toggle")
+                    ) {
+                        Row(
+                            horizontalArrangement = Arrangement.Center,
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier.fillMaxSize()
+                        ) {
+                            Icon(
+                                imageVector = if (selectMode) Icons.Rounded.HighlightAlt else Icons.Rounded.SelectAll,
+                                contentDescription = "Select text (hold for Select All)",
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Spacer(modifier = Modifier.size(4.dp))
+                            Text(
+                                text = if (selectMode) "Sel ON" else "Select",
+                                style = MaterialTheme.typography.labelMedium,
+                                maxLines = 1
+                            )
+                        }
+                    }
+
+                    // Copy
+                    ImeKeyButton(
+                        onClick = {
+                            haptic()
+                            selectMode = false
+                            onCopy()
+                        },
+                        height = editRowHeight,
+                        containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+                        modifier = Modifier
+                            .weight(0.9f)
+                            .testTag("ime_copy_key")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.ContentCopy,
+                            contentDescription = "Copy",
+                            modifier = Modifier.size(17.dp)
+                        )
+                    }
+
+                    // Paste
+                    ImeKeyButton(
+                        onClick = {
+                            haptic()
+                            selectMode = false
+                            onPaste()
+                        },
+                        height = editRowHeight,
+                        containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+                        modifier = Modifier
+                            .weight(0.9f)
+                            .testTag("ime_paste_key")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.ContentPaste,
+                            contentDescription = "Paste",
+                            modifier = Modifier.size(17.dp)
+                        )
+                    }
+
+                    // Delete Word
+                    ImeKeyButton(
+                        onClick = {
+                            haptic()
+                            selectMode = false
+                            onDeleteWord()
+                        },
+                        height = editRowHeight,
+                        containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+                        modifier = Modifier
+                            .weight(1.15f)
+                            .testTag("ime_del_word_key")
+                    ) {
+                        Text(
+                            text = "Del W",
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1
+                        )
+                    }
+                }
+
+                // Bottom Ergonomic Space & Action Dock
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -235,6 +538,7 @@ fun VoiceKeyboardContent(
                             haptic()
                             onSwitchKeyboard()
                         },
+                        height = keyHeight,
                         containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
                         modifier = Modifier
                             .weight(1f)
@@ -253,6 +557,7 @@ fun VoiceKeyboardContent(
                             haptic()
                             onUndo()
                         },
+                        height = keyHeight,
                         enabled = canUndo,
                         containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
                         modifier = Modifier
@@ -272,6 +577,7 @@ fun VoiceKeyboardContent(
                             haptic()
                             onComma()
                         },
+                        height = keyHeight,
                         containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
                         modifier = Modifier
                             .weight(0.85f)
@@ -290,6 +596,7 @@ fun VoiceKeyboardContent(
                             haptic()
                             onSpace()
                         },
+                        height = keyHeight,
                         containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
                         modifier = Modifier
                             .weight(2.2f)
@@ -308,6 +615,7 @@ fun VoiceKeyboardContent(
                             haptic()
                             onPeriod()
                         },
+                        height = keyHeight,
                         containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
                         modifier = Modifier
                             .weight(0.85f)
@@ -321,42 +629,22 @@ fun VoiceKeyboardContent(
                     }
 
                     // Backspace with hold-to-repeat
-                    Surface(
-                        shape = RoundedCornerShape(12.dp),
-                        color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                    RepeatKeySurface(
+                        height = keyHeight,
+                        onTrigger = {
+                            haptic()
+                            onBackspace()
+                        },
                         modifier = Modifier
                             .weight(1.15f)
-                            .height(48.dp)
-                            .clip(RoundedCornerShape(12.dp))
-                            .pointerInput(Unit) {
-                                coroutineScope {
-                                    awaitEachGesture {
-                                        awaitFirstDown(requireUnconsumed = false)
-                                        haptic()
-                                        onBackspace()
-                                        val repeatJob = launch {
-                                            delay(380L)
-                                            while (true) {
-                                                haptic()
-                                                onBackspace()
-                                                delay(75L)
-                                            }
-                                        }
-                                        waitForUpOrCancellation()
-                                        repeatJob.cancel()
-                                    }
-                                }
-                            }
                             .testTag("ime_backspace_key")
                     ) {
-                        Box(contentAlignment = Alignment.Center) {
-                            Icon(
-                                imageVector = Icons.AutoMirrored.Rounded.Backspace,
-                                contentDescription = "Backspace",
-                                tint = MaterialTheme.colorScheme.onSurface,
-                                modifier = Modifier.size(20.dp)
-                            )
-                        }
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Rounded.Backspace,
+                            contentDescription = "Backspace",
+                            tint = MaterialTheme.colorScheme.onSurface,
+                            modifier = Modifier.size(20.dp)
+                        )
                     }
 
                     // Contextual Action Key (Send / Search / Done / Enter)
@@ -371,6 +659,7 @@ fun VoiceKeyboardContent(
                             haptic()
                             onImeAction()
                         },
+                        height = keyHeight,
                         containerColor = MaterialTheme.colorScheme.primary,
                         contentColor = MaterialTheme.colorScheme.onPrimary,
                         modifier = Modifier
@@ -390,11 +679,53 @@ fun VoiceKeyboardContent(
 }
 
 @Composable
+private fun RepeatKeySurface(
+    height: Dp,
+    onTrigger: () -> Unit,
+    modifier: Modifier = Modifier,
+    content: @Composable () -> Unit
+) {
+    Surface(
+        shape = RoundedCornerShape(10.dp),
+        color = MaterialTheme.colorScheme.surfaceContainerHigh,
+        contentColor = MaterialTheme.colorScheme.onSurface,
+        modifier = modifier
+            .height(height)
+            .clip(RoundedCornerShape(10.dp))
+            .pointerInput(Unit) {
+                coroutineScope {
+                    awaitEachGesture {
+                        awaitFirstDown(requireUnconsumed = false)
+                        onTrigger()
+                        val repeatJob = launch {
+                            delay(360L)
+                            while (true) {
+                                onTrigger()
+                                delay(70L)
+                            }
+                        }
+                        waitForUpOrCancellation()
+                        repeatJob.cancel()
+                    }
+                }
+            }
+    ) {
+        Box(
+            contentAlignment = Alignment.Center,
+            modifier = Modifier.fillMaxSize()
+        ) {
+            content()
+        }
+    }
+}
+
+@Composable
 private fun StatusBadge(
     status: DictationStatus,
     hasMicPermission: Boolean,
     hasModel: Boolean,
-    pushToTalk: Boolean
+    pushToTalk: Boolean,
+    modifier: Modifier = Modifier
 ) {
     val label = when {
         !hasMicPermission -> stringResource(R.string.ime_no_mic_perm)
@@ -416,7 +747,8 @@ private fun StatusBadge(
         style = MaterialTheme.typography.labelMedium,
         color = tint,
         maxLines = 1,
-        overflow = TextOverflow.Ellipsis
+        overflow = TextOverflow.Ellipsis,
+        modifier = modifier
     )
 }
 
@@ -426,6 +758,8 @@ private fun VoiceDictationCenter(
     hasMicPermission: Boolean,
     hasModel: Boolean,
     pushToTalkMode: Boolean,
+    waveformHeight: Dp,
+    micSize: Dp,
     onToggleMic: () -> Unit,
     onStartPushToTalk: () -> Unit,
     onStopPushToTalk: () -> Unit,
@@ -449,16 +783,16 @@ private fun VoiceDictationCenter(
     )
 
     Surface(
-        shape = RoundedCornerShape(24.dp),
+        shape = RoundedCornerShape(22.dp),
         color = MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = 0.65f),
         modifier = Modifier.fillMaxWidth()
     ) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 14.dp, vertical = 12.dp),
+                .padding(horizontal = 14.dp, vertical = 10.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.spacedBy(10.dp)
+            verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
             if (status is DictationStatus.Error) {
                 Surface(
@@ -493,7 +827,7 @@ private fun VoiceDictationCenter(
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(84.dp),
+                    .height(waveformHeight),
                 contentAlignment = Alignment.Center
             ) {
                 AcousticWaveformBars(
@@ -504,15 +838,12 @@ private fun VoiceDictationCenter(
                     modifier = Modifier.fillMaxSize()
                 )
 
-                val micContainerColor = when {
-                    isListening -> errorColor
-                    else -> primaryColor
-                }
+                val micContainerColor = if (isListening) errorColor else primaryColor
                 val micContentColor = Color.White
 
                 val micModifier = if (pushToTalkMode) {
                     Modifier
-                        .size(72.dp)
+                        .size(micSize)
                         .scale(pulseScale)
                         .clip(CircleShape)
                         .background(micContainerColor)
@@ -528,7 +859,7 @@ private fun VoiceDictationCenter(
                         .testTag("ime_mic_button")
                 } else {
                     Modifier
-                        .size(72.dp)
+                        .size(micSize)
                         .scale(pulseScale)
                         .testTag("ime_mic_button")
                 }
@@ -570,19 +901,19 @@ private fun MicInnerIcon(isListening: Boolean, isLoading: Boolean, tint: Color) 
             loading -> CircularProgressIndicator(
                 color = tint,
                 strokeWidth = 3.dp,
-                modifier = Modifier.size(28.dp)
+                modifier = Modifier.size(26.dp)
             )
             listening -> Icon(
                 imageVector = Icons.Rounded.Stop,
                 contentDescription = "Stop dictation",
                 tint = tint,
-                modifier = Modifier.size(32.dp)
+                modifier = Modifier.size(30.dp)
             )
             else -> Icon(
                 imageVector = Icons.Rounded.Mic,
                 contentDescription = "Start voice dictation",
                 tint = tint,
-                modifier = Modifier.size(32.dp)
+                modifier = Modifier.size(30.dp)
             )
         }
     }
@@ -639,6 +970,7 @@ fun AcousticWaveformBars(
 @Composable
 private fun ImeKeyButton(
     onClick: () -> Unit,
+    height: Dp,
     modifier: Modifier = Modifier,
     enabled: Boolean = true,
     containerColor: Color,
@@ -651,7 +983,7 @@ private fun ImeKeyButton(
         shape = RoundedCornerShape(12.dp),
         color = if (enabled) containerColor else containerColor.copy(alpha = 0.45f),
         contentColor = if (enabled) contentColor else contentColor.copy(alpha = 0.38f),
-        modifier = modifier.height(48.dp)
+        modifier = modifier.height(height)
     ) {
         Box(
             contentAlignment = Alignment.Center,
