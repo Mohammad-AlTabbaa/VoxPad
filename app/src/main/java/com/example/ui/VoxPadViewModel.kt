@@ -19,6 +19,7 @@ import com.example.asr.DictationStatus
 import com.example.asr.TranscriptAction
 import com.example.captions.CaptionOverlayService
 import com.example.captions.CaptionOverlayState
+import com.example.captions.ForegroundAppDetector
 import com.example.captions.MediaProjectionConsentActivity
 import com.example.data.CaptionTranscriptEntry
 import com.example.data.LanguageVariant
@@ -38,7 +39,8 @@ data class SystemSetupStatus(
     val isImeEnabled: Boolean = false,
     val isImeSelected: Boolean = false,
     val hasOverlayPermission: Boolean = false,
-    val hasNotificationPermission: Boolean = true
+    val hasNotificationPermission: Boolean = true,
+    val hasUsageAccess: Boolean = false
 )
 
 data class SandboxTranscriptState(
@@ -138,12 +140,15 @@ class VoxPadViewModel(application: Application) : AndroidViewModel(application) 
             true
         }
 
+        val hasUsageAccess = ForegroundAppDetector.hasUsageAccess(app)
+
         _systemStatus.value = SystemSetupStatus(
             hasMicPermission = coordinator.hasMicPermission(),
             isImeEnabled = isEnabled,
             isImeSelected = isSelected,
             hasOverlayPermission = hasOverlay,
-            hasNotificationPermission = hasNotif
+            hasNotificationPermission = hasNotif,
+            hasUsageAccess = hasUsageAccess
         )
     }
 

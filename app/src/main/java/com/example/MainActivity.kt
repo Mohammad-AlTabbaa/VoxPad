@@ -61,6 +61,7 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.example.captions.DialectAutoDetector
+import com.example.captions.ForegroundAppDetector
 import com.example.data.ModelInstallState
 import com.example.ui.VoxPadViewModel
 import com.example.ui.screens.HistoryScreen
@@ -276,6 +277,11 @@ private fun VoxPadRootApp(
                         onRequestNotificationPermission = {
                             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                                 notifPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                            }
+                        },
+                        onRequestUsageAccess = {
+                            runCatching {
+                                context.startActivity(ForegroundAppDetector.openUsageAccessSettingsIntent())
                             }
                         },
                         onOpenCaptionPopupNow = { viewModel.openCaptionPopupNow() },

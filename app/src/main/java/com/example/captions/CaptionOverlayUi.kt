@@ -28,6 +28,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.ContentCopy
+import androidx.compose.material.icons.rounded.DeleteSweep
 import androidx.compose.material.icons.rounded.GraphicEq
 import androidx.compose.material.icons.rounded.History
 import androidx.compose.material.icons.rounded.Mic
@@ -45,10 +46,10 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.testTag
@@ -62,6 +63,8 @@ import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import com.example.R
 import com.example.data.AudioCaptureSource
+import java.text.SimpleDateFormat
+import java.util.Date
 import java.util.Locale
 
 @Composable
@@ -70,6 +73,7 @@ fun CaptionOverlayRoot(
     onStartFromPrompt: () -> Unit,
     onDismissPrompt: () -> Unit,
     onSwitchDialect: () -> Unit,
+    onClearSession: () -> Unit,
     onCopy: () -> Unit,
     onOpenHistory: () -> Unit,
     onToggleMinimize: () -> Unit,
@@ -83,6 +87,8 @@ fun CaptionOverlayRoot(
         when (mode) {
             OverlayMode.Hidden -> Spacer(modifier = Modifier.size(0.dp))
             OverlayMode.PromptPill -> PromptPillOverlay(
+                appLabel = state.activeApp.displayName,
+                hasSpecificApp = state.activeApp.packageName.isNotBlank(),
                 onStart = onStartFromPrompt,
                 onDismiss = onDismissPrompt,
                 onDragDelta = onDragDelta
@@ -90,6 +96,7 @@ fun CaptionOverlayRoot(
             OverlayMode.CapturingExpanded -> ExpandedCaptionCardOverlay(
                 state = state,
                 onSwitchDialect = onSwitchDialect,
+                onClearSession = onClearSession,
                 onCopy = onCopy,
                 onOpenHistory = onOpenHistory,
                 onMinimize = onToggleMinimize,
@@ -108,10 +115,18 @@ fun CaptionOverlayRoot(
 
 @Composable
 private fun PromptPillOverlay(
+    appLabel: String,
+    hasSpecificApp: Boolean,
     onStart: () -> Unit,
     onDismiss: () -> Unit,
     onDragDelta: (Float, Float) -> Unit
 ) {
+    val label = if (hasSpecificApp) {
+        "$appLabel • Transcribe"
+    } else {
+        stringResource(R.string.captions_prompt_label)
+    }
+
     Surface(
         shape = CircleShape,
         color = MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = 0.96f),
@@ -151,10 +166,11 @@ private fun PromptPillOverlay(
                         modifier = Modifier.size(18.dp)
                     )
                     Text(
-                        text = stringResource(R.string.captions_prompt_label),
+                        text = label,
                         style = MaterialTheme.typography.labelLarge,
                         color = MaterialTheme.colorScheme.onPrimaryContainer,
-                        maxLines = 1
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
                     )
                 }
             }
@@ -180,6 +196,7 @@ private fun PromptPillOverlay(
 private fun ExpandedCaptionCardOverlay(
     state: CaptionOverlayState,
     onSwitchDialect: () -> Unit,
+    onClearSession: () -> Unit,
     onCopy: () -> Unit,
     onOpenHistory: () -> Unit,
     onMinimize: () -> Unit,
@@ -187,8 +204,10 @@ private fun ExpandedCaptionCardOverlay(
     onDragDelta: (Float, Float) -> Unit
 ) {
     val scrollState = rememberScrollState()
-    LaunchedEffect(state.fullText) {
-        // Auto-scroll smoothly to keep the newest caption lines visible
+    val visibleGroups = remember(state.speechGroups) {
+        state.speechGroups.filter { !it.isEmpty }
+    }
+    LaunchedEffect(state.fullText, visibleGroups.size) {
         scrollState.animateScrollTo(scrollState.maxValue)
     }
 
@@ -200,11 +219,11 @@ private fun ExpandedCaptionCardOverlay(
 
     Surface(
         shape = RoundedCornerShape(22.dp),
-        color = MaterialTheme.colorScheme.surface.copy(alpha = 0.94f),
+        color = MaterialTheme.colorScheme.surface.copy(alpha = 0.95f),
         shadowElevation = 12.dp,
         tonalElevation = 6.dp,
         modifier = Modifier
-            .widthIn(min = 280.dp, max = 380.dp)
+            .widthIn(min = 290.dp, max = 384.dp)
             .fillMaxWidth()
             .border(
                 width = 1.dp,
@@ -213,30 +232,27 @@ private fun ExpandedCaptionCardOverlay(
             )
             .testTag("overlay_expanded_card")
     ) {
-        Column(
-            modifier = Modifier.fillMaxWidth()
-        ) {
+        Column(modifier = Modifier.fillMaxWidth()) {
             // Draggable Header Bar
             Row(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween,
                 modifier = Modifier
                     .fillMaxWidth()
-                    .background(MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = 0.75f))
+                    .background(MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = 0.78f))
                     .pointerInput(Unit) {
                         detectDragGestures { change, dragAmount ->
                             change.consume()
                             onDragDelta(dragAmount.x, dragAmount.y)
                         }
                     }
-                    .padding(start = 10.dp, end = 4.dp, top = 4.dp, bottom = 4.dp)
+                    .padding(start = 10.dp, end = 2.dp, top = 2.dp, bottom = 2.dp)
             ) {
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    horizontalArrangement = Arrangement.spacedBy(5.dp),
                     modifier = Modifier.weight(1f)
                 ) {
-                    // Dialect badge (tappable to flip A <-> B)
                     Surface(
                         onClick = onSwitchDialect,
                         enabled = state.canSwitchDialect,
@@ -274,7 +290,6 @@ private fun ExpandedCaptionCardOverlay(
                         }
                     }
 
-                    // Audio source chip
                     Surface(
                         shape = RoundedCornerShape(8.dp),
                         color = if (state.audioSource == AudioCaptureSource.INTERNAL) {
@@ -319,11 +334,24 @@ private fun ExpandedCaptionCardOverlay(
                     }
                 }
 
-                // Action Icons (48dp touch targets)
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     IconButton(
+                        onClick = onClearSession,
+                        enabled = visibleGroups.isNotEmpty(),
+                        modifier = Modifier
+                            .minimumInteractiveComponentSize()
+                            .testTag("overlay_clear_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.DeleteSweep,
+                            contentDescription = "Save and clear popup text",
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.size(18.dp)
+                        )
+                    }
+                    IconButton(
                         onClick = onCopy,
-                        enabled = state.fullText.isNotBlank(),
+                        enabled = visibleGroups.isNotEmpty(),
                         modifier = Modifier
                             .minimumInteractiveComponentSize()
                             .testTag("overlay_copy_button")
@@ -336,7 +364,7 @@ private fun ExpandedCaptionCardOverlay(
                             } else {
                                 MaterialTheme.colorScheme.onSurfaceVariant
                             },
-                            modifier = Modifier.size(18.dp)
+                            modifier = Modifier.size(17.dp)
                         )
                     }
                     IconButton(
@@ -381,52 +409,39 @@ private fun ExpandedCaptionCardOverlay(
                 }
             }
 
-            // Live Caption Viewport
-            val layoutDir = if (state.isRtl) LayoutDirection.Rtl else LayoutDirection.Ltr
-            CompositionLocalProvider(LocalLayoutDirection provides layoutDir) {
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .heightIn(min = 76.dp, max = 180.dp)
-                        .padding(horizontal = 14.dp, vertical = 10.dp)
-                        .verticalScroll(scrollState)
-                ) {
-                    when {
-                        state.errorMessage != null -> {
-                            Text(
-                                text = state.errorMessage,
-                                style = MaterialTheme.typography.bodyMedium,
-                                color = MaterialTheme.colorScheme.error
-                            )
-                        }
-                        state.fullText.isEmpty() -> {
-                            Text(
-                                text = state.statusMessage
-                                    ?: if (state.isDetectingLanguage) {
-                                        stringResource(R.string.captions_detecting)
-                                    } else {
-                                        "Listening for speech…"
-                                    },
-                                style = MaterialTheme.typography.bodyLarge,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                        }
-                        else -> {
-                            val committedColor = MaterialTheme.colorScheme.onSurface
-                            val composingColor = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.58f)
-                            Text(
-                                text = buildAnnotatedString {
-                                    withStyle(SpanStyle(color = committedColor)) {
-                                        append(state.committedText)
-                                    }
-                                    if (state.composingText.isNotEmpty()) {
-                                        withStyle(SpanStyle(color = composingColor)) {
-                                            append(state.composingText)
-                                        }
-                                    }
+            // Grouped Live Caption Viewport
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 84.dp, max = 216.dp)
+                    .padding(horizontal = 12.dp, vertical = 10.dp)
+                    .verticalScroll(scrollState),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                when {
+                    state.errorMessage != null -> {
+                        Text(
+                            text = state.errorMessage,
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.error
+                        )
+                    }
+                    visibleGroups.isEmpty() -> {
+                        Text(
+                            text = state.statusMessage
+                                ?: if (state.isDetectingLanguage) {
+                                    stringResource(R.string.captions_detecting)
+                                } else {
+                                    "Listening to ${state.activeApp.displayName}…"
                                 },
-                                style = MaterialTheme.typography.bodyLarge
-                            )
+                            style = MaterialTheme.typography.bodyLarge,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.padding(vertical = 8.dp, horizontal = 4.dp)
+                        )
+                    }
+                    else -> {
+                        visibleGroups.forEach { group ->
+                            SpeechGroupBubble(group = group)
                         }
                     }
                 }
@@ -464,7 +479,7 @@ private fun ExpandedCaptionCardOverlay(
                             ?: if (state.isDetectingLanguage) {
                                 stringResource(R.string.captions_detecting)
                             } else {
-                                state.detectedDialect?.variant?.label ?: "Offline"
+                                state.activeApp.displayName
                             }
                         Text(
                             text = footerStatus,
@@ -477,9 +492,70 @@ private fun ExpandedCaptionCardOverlay(
                 }
 
                 Text(
-                    text = "${formatDuration(state.elapsedSeconds)} • ${state.wordCount}w",
+                    text = "${formatDuration(state.elapsedSeconds)} • ${visibleGroups.size}g • ${state.wordCount}w",
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun SpeechGroupBubble(group: SpeechGroup) {
+    val timeLabel = remember(group.startedAtMillis) {
+        formatClockTime(group.startedAtMillis)
+    }
+    val committedColor = MaterialTheme.colorScheme.onSurface
+    val composingColor = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.56f)
+
+    Surface(
+        shape = RoundedCornerShape(14.dp),
+        color = MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = 0.72f),
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("overlay_speech_group_${group.id}")
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 10.dp, vertical = 7.dp),
+            verticalArrangement = Arrangement.spacedBy(3.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = "${group.appLabel} • ${group.langCode.substringBefore('-').uppercase()}",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.primary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Text(
+                    text = timeLabel,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+
+            val dir = if (group.isRtl) LayoutDirection.Rtl else LayoutDirection.Ltr
+            CompositionLocalProvider(LocalLayoutDirection provides dir) {
+                Text(
+                    text = buildAnnotatedString {
+                        withStyle(SpanStyle(color = committedColor)) {
+                            append(group.committedText)
+                        }
+                        if (group.composingText.isNotEmpty()) {
+                            withStyle(SpanStyle(color = composingColor)) {
+                                append(group.composingText)
+                            }
+                        }
+                    },
+                    style = MaterialTheme.typography.bodyLarge,
+                    modifier = Modifier.fillMaxWidth()
                 )
             }
         }
@@ -539,4 +615,9 @@ fun formatDuration(seconds: Int): String {
     val mins = safe / 60
     val secs = safe % 60
     return String.format(Locale.US, "%02d:%02d", mins, secs)
+}
+
+fun formatClockTime(millis: Long): String {
+    if (millis <= 0L) return ""
+    return SimpleDateFormat("HH:mm:ss", Locale.US).format(Date(millis))
 }

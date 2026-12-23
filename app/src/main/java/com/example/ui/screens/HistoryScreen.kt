@@ -57,6 +57,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import com.example.R
+import com.example.captions.formatClockTime
 import com.example.captions.formatDuration
 import com.example.data.AudioCaptureSource
 import com.example.data.CaptionTranscriptEntry
@@ -372,7 +373,9 @@ private fun HistoryEntryCard(
                                 modifier = Modifier.size(12.dp)
                             )
                             Text(
-                                text = if (entry.source == AudioCaptureSource.INTERNAL) "Internal" else "Mic",
+                                text = entry.sourceAppLabel.ifBlank {
+                                    if (entry.source == AudioCaptureSource.INTERNAL) "Internal" else "Mic"
+                                },
                                 style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.onSecondaryContainer
                             )
@@ -387,15 +390,46 @@ private fun HistoryEntryCard(
                 )
             }
 
-            val dir = if (entry.isRtl) LayoutDirection.Rtl else LayoutDirection.Ltr
-            CompositionLocalProvider(LocalLayoutDirection provides dir) {
-                Text(
-                    text = entry.text,
-                    style = MaterialTheme.typography.bodyLarge,
-                    maxLines = if (expanded) Int.MAX_VALUE else 3,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.fillMaxWidth()
-                )
+            if (expanded && entry.segments.size > 1) {
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    entry.segments.forEach { seg ->
+                        Surface(
+                            shape = RoundedCornerShape(10.dp),
+                            color = MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = 0.65f),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                                verticalArrangement = Arrangement.spacedBy(2.dp)
+                            ) {
+                                Text(
+                                    text = "${formatClockTime(seg.startedAtMillis)} • ${seg.langCode.substringBefore('-').uppercase()}",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.primary
+                                )
+                                val segDir = if (seg.isRtl) LayoutDirection.Rtl else LayoutDirection.Ltr
+                                CompositionLocalProvider(LocalLayoutDirection provides segDir) {
+                                    Text(
+                                        text = seg.text,
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        modifier = Modifier.fillMaxWidth()
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            } else {
+                val dir = if (entry.isRtl) LayoutDirection.Rtl else LayoutDirection.Ltr
+                CompositionLocalProvider(LocalLayoutDirection provides dir) {
+                    Text(
+                        text = entry.text,
+                        style = MaterialTheme.typography.bodyLarge,
+                        maxLines = if (expanded) Int.MAX_VALUE else 3,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
             }
 
             Row(
@@ -404,13 +438,17 @@ private fun HistoryEntryCard(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Text(
-                    text = "${entry.wordCount} words",
+                    text = if (entry.segments.size > 1) {
+                        "${entry.segments.size} groups • ${entry.wordCount} words"
+                    } else {
+                        "${entry.wordCount} words"
+                    },
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
 
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    if (entry.text.length > 140) {
+                    if (entry.text.length > 140 || entry.segments.size > 1) {
                         IconButton(
                             onClick = { expanded = !expanded },
                             modifier = Modifier

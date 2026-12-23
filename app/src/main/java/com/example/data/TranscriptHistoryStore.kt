@@ -20,6 +20,13 @@ enum class AudioCaptureSource {
     MIC
 }
 
+data class SpeechSegmentEntry(
+    val text: String,
+    val startedAtMillis: Long,
+    val langCode: String = "en",
+    val isRtl: Boolean = false
+)
+
 data class CaptionTranscriptEntry(
     val id: String = UUID.randomUUID().toString(),
     val text: String,
@@ -27,6 +34,9 @@ data class CaptionTranscriptEntry(
     val detectedLangLabel: String,
     val isRtl: Boolean = false,
     val source: AudioCaptureSource = AudioCaptureSource.INTERNAL,
+    val sourceAppPackage: String = "",
+    val sourceAppLabel: String = "Media Audio",
+    val segments: List<SpeechSegmentEntry> = emptyList(),
     val startedAtMillis: Long = System.currentTimeMillis(),
     val durationSeconds: Int = 0,
     val wordCount: Int = countWords(text)
@@ -53,9 +63,23 @@ internal object TranscriptHistoryCodec {
             obj.put("detectedLangLabel", entry.detectedLangLabel)
             obj.put("isRtl", entry.isRtl)
             obj.put("source", entry.source.name)
+            obj.put("sourceAppPackage", entry.sourceAppPackage)
+            obj.put("sourceAppLabel", entry.sourceAppLabel)
             obj.put("startedAtMillis", entry.startedAtMillis)
             obj.put("durationSeconds", entry.durationSeconds)
             obj.put("wordCount", entry.wordCount)
+            if (entry.segments.isNotEmpty()) {
+                val segArr = JSONArray()
+                for (seg in entry.segments) {
+                    val segObj = JSONObject()
+                    segObj.put("text", seg.text)
+                    segObj.put("startedAtMillis", seg.startedAtMillis)
+                    segObj.put("langCode", seg.langCode)
+                    segObj.put("isRtl", seg.isRtl)
+                    segArr.put(segObj)
+                }
+                obj.put("segments", segArr)
+            }
             arr.put(obj)
         }
         return arr.toString()
@@ -73,6 +97,27 @@ internal object TranscriptHistoryCodec {
                     val sourceName = obj.optString("source", AudioCaptureSource.INTERNAL.name)
                     val source = runCatching { AudioCaptureSource.valueOf(sourceName) }
                         .getOrDefault(AudioCaptureSource.INTERNAL)
+                    val segArr = obj.optJSONArray("segments")
+                    val segments = if (segArr != null) {
+                        buildList(segArr.length()) {
+                            for (j in 0 until segArr.length()) {
+                                val s = segArr.optJSONObject(j) ?: continue
+                                val sText = s.optString("text", "")
+                                if (sText.isNotBlank()) {
+                                    add(
+                                        SpeechSegmentEntry(
+                                            text = sText,
+                                            startedAtMillis = s.optLong("startedAtMillis", 0L),
+                                            langCode = s.optString("langCode", obj.optString("detectedLangCode", "en")),
+                                            isRtl = s.optBoolean("isRtl", obj.optBoolean("isRtl", false))
+                                        )
+                                    )
+                                }
+                            }
+                        }
+                    } else {
+                        emptyList()
+                    }
                     add(
                         CaptionTranscriptEntry(
                             id = obj.optString("id", UUID.randomUUID().toString()),
@@ -81,6 +126,9 @@ internal object TranscriptHistoryCodec {
                             detectedLangLabel = obj.optString("detectedLangLabel", "English"),
                             isRtl = obj.optBoolean("isRtl", false),
                             source = source,
+                            sourceAppPackage = obj.optString("sourceAppPackage", ""),
+                            sourceAppLabel = obj.optString("sourceAppLabel", "Media Audio"),
+                            segments = segments,
                             startedAtMillis = obj.optLong("startedAtMillis", 0L),
                             durationSeconds = obj.optInt("durationSeconds", 0),
                             wordCount = obj.optInt(
@@ -105,7 +153,8 @@ internal object TranscriptHistoryCodec {
                 entry.detectedLangCode.equals(langFilterCode, ignoreCase = true)
             val matchesQuery = normQuery.isEmpty() ||
                 entry.text.lowercase().contains(normQuery) ||
-                entry.detectedLangLabel.lowercase().contains(normQuery)
+                entry.detectedLangLabel.lowercase().contains(normQuery) ||
+                entry.sourceAppLabel.lowercase().contains(normQuery)
             matchesLang && matchesQuery
         }
     }

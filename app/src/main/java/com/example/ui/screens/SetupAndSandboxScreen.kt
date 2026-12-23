@@ -19,6 +19,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Apps
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.DeleteSweep
 import androidx.compose.material.icons.rounded.Download
@@ -85,6 +86,7 @@ fun SetupAndSandboxScreen(
     onToggleAudioWatcher: (Boolean) -> Unit,
     onRequestOverlayPermission: () -> Unit,
     onRequestNotificationPermission: () -> Unit,
+    onRequestUsageAccess: () -> Unit,
     onOpenCaptionPopupNow: () -> Unit,
     onRequestMicPermission: () -> Unit,
     onOpenImeSettings: () -> Unit,
@@ -176,6 +178,7 @@ fun SetupAndSandboxScreen(
                     onToggleWatcher = onToggleAudioWatcher,
                     onRequestOverlay = onRequestOverlayPermission,
                     onRequestNotifications = onRequestNotificationPermission,
+                    onRequestUsageAccess = onRequestUsageAccess,
                     onOpenNow = onOpenCaptionPopupNow
                 )
             }
@@ -213,6 +216,7 @@ private fun AudioCaptionWatcherCard(
     onToggleWatcher: (Boolean) -> Unit,
     onRequestOverlay: () -> Unit,
     onRequestNotifications: () -> Unit,
+    onRequestUsageAccess: () -> Unit,
     onOpenNow: () -> Unit
 ) {
     val canStart = systemStatus.hasMicPermission && systemStatus.hasOverlayPermission && hasDownloadedModel
@@ -344,6 +348,39 @@ private fun AudioCaptionWatcherCard(
                         modifier = Modifier
                             .minimumInteractiveComponentSize()
                             .testTag("grant_notifications_button")
+                    ) {
+                        Text(stringResource(R.string.action_grant))
+                    }
+                }
+            }
+
+            if (!systemStatus.hasUsageAccess) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Apps,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Text(
+                            text = stringResource(R.string.captions_usage_perm_title),
+                            style = MaterialTheme.typography.bodyMedium
+                        )
+                    }
+                    FilledTonalButton(
+                        onClick = onRequestUsageAccess,
+                        modifier = Modifier
+                            .minimumInteractiveComponentSize()
+                            .testTag("grant_usage_access_button")
                     ) {
                         Text(stringResource(R.string.action_grant))
                     }

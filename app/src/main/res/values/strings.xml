@@ -41,6 +41,7 @@
     <string name="captions_overlay_perm_desc">Lets the floating prompt pill and live caption card appear above playing videos.</string>
     <string name="captions_notif_perm_title">Notifications</string>
     <string name="captions_notif_perm_desc">Shows persistent Stop/Transcribe controls while Audio Watcher is active.</string>
+    <string name="captions_usage_perm_title">App Names &amp; Auto-Clear (Optional)</string>
     <string name="captions_prompt_label">Audio playing • Transcribe</string>
     <string name="captions_start_now">Open Caption Popup</string>
     <string name="captions_source_internal">INTERNAL</string>
@@ -51,7 +52,7 @@
 
     <string name="history_title">Transcript History</string>
     <string name="history_subtitle">Saved offline captions from videos and voice messages on this device.</string>
-    <string name="history_search_hint">Search transcripts or languages…</string>
+    <string name="history_search_hint">Search apps, transcripts, or languages…</string>
     <string name="history_empty_title">No transcripts yet</string>
     <string name="history_empty_desc">Enable Live Audio Caption Popup in Setup &amp; Test, then play a video or voice message to capture transcripts here.</string>
     <string name="history_clear_all">Clear All</string>

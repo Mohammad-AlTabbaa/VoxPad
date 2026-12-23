@@ -5,10 +5,14 @@ import androidx.test.core.app.ApplicationProvider
 import com.example.asr.TinyAsrWord
 import com.example.asr.TranscriptDeduplicator
 import com.example.captions.DialectAutoDetector
+import com.example.captions.ForegroundAppDetector
 import com.example.captions.ResolvedDialect
+import com.example.captions.SpeechGroup
+import com.example.captions.SpeechGroupBuilder
 import com.example.data.AudioCaptureSource
 import com.example.data.CaptionTranscriptEntry
 import com.example.data.ModelInstallState
+import com.example.data.SpeechSegmentEntry
 import com.example.data.TinyAsrCatalog
 import com.example.data.TranscriptHistoryCodec
 import com.example.data.UserPreferences
@@ -192,5 +196,147 @@ class ExampleRobolectricTest {
     }
     assertEquals(TranscriptHistoryCodec.MAX_ENTRIES, capped.size)
     assertEquals("id_210", capped.first().id)
+  }
+
+  @Test
+  fun `speech group builder splits by time gap, app change, and language change`() {
+    assertTrue(
+      SpeechGroupBuilder.shouldStartNewGroup(
+        current = null,
+        nowMillis = 10_000L,
+        appPackage = "com.google.android.youtube",
+        langCode = "en"
+      )
+    )
+
+    val emptyCurrent = SpeechGroup(
+      appPackage = "com.google.android.youtube",
+      appLabel = "YouTube",
+      langCode = "en",
+      startedAtMillis = 1_000L,
+      lastUpdatedMillis = 1_000L
+    )
+    assertFalse(
+      SpeechGroupBuilder.shouldStartNewGroup(
+        current = emptyCurrent,
+        nowMillis = 20_000L,
+        appPackage = "org.telegram.messenger",
+        langCode = "ar"
+      )
+    )
+
+    val active = emptyCurrent.copy(committedText = "Hello everyone")
+    // Under gap threshold, same app and language -> stay in group
+    assertFalse(
+      SpeechGroupBuilder.shouldStartNewGroup(
+        current = active,
+        nowMillis = 4_999L,
+        appPackage = "com.google.android.youtube",
+        langCode = "en"
+      )
+    )
+    // At/over 4s gap threshold -> new group
+    assertTrue(
+      SpeechGroupBuilder.shouldStartNewGroup(
+        current = active,
+        nowMillis = 5_000L,
+        appPackage = "com.google.android.youtube",
+        langCode = "en"
+      )
+    )
+    // App changed -> new group
+    assertTrue(
+      SpeechGroupBuilder.shouldStartNewGroup(
+        current = active,
+        nowMillis = 2_000L,
+        appPackage = "org.telegram.messenger",
+        langCode = "en"
+      )
+    )
+    // Language changed -> new group
+    assertTrue(
+      SpeechGroupBuilder.shouldStartNewGroup(
+        current = active,
+        nowMillis = 2_000L,
+        appPackage = "com.google.android.youtube",
+        langCode = "ar"
+      )
+    )
+  }
+
+  @Test
+  fun `speech group builder detects app switch clear and flattens groups`() {
+    assertTrue(
+      SpeechGroupBuilder.shouldClearForAppSwitch(
+        previousAppPackage = "com.google.android.youtube",
+        nextAppPackage = "org.telegram.messenger"
+      )
+    )
+    assertFalse(
+      SpeechGroupBuilder.shouldClearForAppSwitch(
+        previousAppPackage = "com.google.android.youtube",
+        nextAppPackage = "com.google.android.youtube"
+      )
+    )
+    assertFalse(
+      SpeechGroupBuilder.shouldClearForAppSwitch(
+        previousAppPackage = "",
+        nextAppPackage = "org.telegram.messenger"
+      )
+    )
+    assertFalse(
+      SpeechGroupBuilder.shouldClearForAppSwitch(
+        previousAppPackage = "com.google.android.youtube",
+        nextAppPackage = ""
+      )
+    )
+
+    val flattened = SpeechGroupBuilder.flattenGroupsText(
+      listOf(
+        SpeechGroup(committedText = " First sentence. "),
+        SpeechGroup(committedText = "   "),
+        SpeechGroup(committedText = "Second sentence.", composingText = " Going on")
+      )
+    )
+    assertEquals("First sentence.\n\nSecond sentence. Going on", flattened)
+  }
+
+  @Test
+  fun `foreground app detector formats fallback package labels`() {
+    assertEquals("Media Audio", ForegroundAppDetector.formatPackageFallback(""))
+    assertEquals("Spotify", ForegroundAppDetector.formatPackageFallback("com.example.spotify.app"))
+    assertEquals("Podcasts", ForegroundAppDetector.formatPackageFallback("org.acme.podcasts"))
+  }
+
+  @Test
+  fun `transcript history codec preserves app metadata and speech segments`() {
+    val entry = CaptionTranscriptEntry(
+      id = "grp_1",
+      text = "Part one\n\nPart two",
+      detectedLangCode = "en",
+      detectedLangLabel = "English",
+      isRtl = false,
+      source = AudioCaptureSource.INTERNAL,
+      sourceAppPackage = "com.google.android.youtube",
+      sourceAppLabel = "YouTube",
+      segments = listOf(
+        SpeechSegmentEntry(text = "Part one", startedAtMillis = 1_000L, langCode = "en", isRtl = false),
+        SpeechSegmentEntry(text = "Part two", startedAtMillis = 8_000L, langCode = "ar", isRtl = true)
+      ),
+      startedAtMillis = 1_000L,
+      durationSeconds = 12
+    )
+
+    val restored = TranscriptHistoryCodec.deserialize(TranscriptHistoryCodec.serialize(listOf(entry)))
+    assertEquals(1, restored.size)
+    assertEquals("com.google.android.youtube", restored[0].sourceAppPackage)
+    assertEquals("YouTube", restored[0].sourceAppLabel)
+    assertEquals(2, restored[0].segments.size)
+    assertEquals("Part two", restored[0].segments[1].text)
+    assertEquals("ar", restored[0].segments[1].langCode)
+    assertTrue(restored[0].segments[1].isRtl)
+
+    val appSearch = TranscriptHistoryCodec.filterEntries(restored, query = "youtube", langFilterCode = null)
+    assertEquals(1, appSearch.size)
   }
 }

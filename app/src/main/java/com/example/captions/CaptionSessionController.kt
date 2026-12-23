@@ -12,6 +12,7 @@ import com.example.data.AudioCaptureSource
 import com.example.data.CaptionTranscriptEntry
 import com.example.data.ModelCatalogRepository
 import com.example.data.SettingsPreferences
+import com.example.data.SpeechSegmentEntry
 import com.example.data.TranscriptHistoryStore
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -27,9 +28,9 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
 
 /**
- * Owns live audio captioning state, A/B auto language detection (native same-pack switching
- * and short cross-pack probe comparison), fallback between internal audio & microphone,
- * clipboard copy feedback, and saving completed transcripts to local history.
+ * Owns live audio captioning state, A/B auto language detection, speech grouping by
+ * app + time gap, automatic saving & clearing between apps/sessions, clipboard copy
+ * feedback, and internal-to-mic fallback.
  */
 class CaptionSessionController(
     private val context: Context,
@@ -47,6 +48,7 @@ class CaptionSessionController(
 
     private var timerJob: Job? = null
     private var copiedFlashJob: Job? = null
+    private var noticeJob: Job? = null
     private var engineEventJob: Job? = null
     private var probeJob: Job? = null
 
@@ -59,13 +61,14 @@ class CaptionSessionController(
     private var slotA: ResolvedDialect? = null
     private var slotB: ResolvedDialect? = null
     private var activeDialect: ResolvedDialect? = null
+    private var currentApp: DetectedAppInfo = DetectedAppInfo.UNKNOWN
 
     private var autoPunctuation = true
     private var autoCapitalize = true
     private var autoSaveHistory = true
 
     private var segmentCommittedText = StringBuilder()
-    private var hasAnyCommittedText = false
+    private var groupHasCommittedText = false
     private var sessionStartedAtMillis = 0L
 
     private var externalPlaybackCheck: () -> Boolean = { true }
@@ -86,17 +89,24 @@ class CaptionSessionController(
     fun showPromptPill() {
         if (sessionActive) return
         if (dictationCoordinator.isActivelyDictating) return
+        val detectedApp = ForegroundAppDetector.detectCurrentApp(context)
         val curMode = _state.value.mode
         if (curMode == OverlayMode.Hidden) {
             _state.update {
                 it.copy(
                     mode = OverlayMode.PromptPill,
+                    activeApp = detectedApp,
+                    speechGroups = emptyList(),
                     errorMessage = null,
                     statusMessage = null
                 )
             }
+        } else if (curMode == OverlayMode.PromptPill && detectedApp != itApp()) {
+            _state.update { it.copy(activeApp = detectedApp) }
         }
     }
+
+    private fun itApp(): DetectedAppInfo = _state.value.activeApp
 
     fun hidePromptIfIdle() {
         if (!sessionActive && _state.value.mode == OverlayMode.PromptPill) {
@@ -115,6 +125,22 @@ class CaptionSessionController(
         }
     }
 
+    fun clearCurrentSessionText() {
+        if (!sessionActive) return
+        saveCurrentSnapshotToHistory(_state.value)
+        segmentCommittedText = StringBuilder()
+        groupHasCommittedText = false
+        sessionStartedAtMillis = System.currentTimeMillis()
+        _state.update {
+            it.copy(
+                speechGroups = emptyList(),
+                elapsedSeconds = 0,
+                errorMessage = null
+            )
+        }
+        flashStatus("Cleared for new clip")
+    }
+
     fun copyTranscript() {
         val text = _state.value.fullText.trim()
         if (text.isEmpty()) return
@@ -129,7 +155,8 @@ class CaptionSessionController(
     }
 
     fun startSession(projection: MediaProjection?) {
-        stopInternalResources(saveToHistory = false)
+        // Save any previous session before clearing for the new session
+        stopInternalResources(saveToHistory = true)
         dictationCoordinator.releaseForCaptionOverlay()
 
         scope.launch {
@@ -143,11 +170,16 @@ class CaptionSessionController(
                 installStates = repository.installStates.value,
                 prefs = prefs
             )
+            val detectedApp = ForegroundAppDetector.detectCurrentApp(context)
+            currentApp = detectedApp
+
             if (resolvedA == null) {
                 projection?.let { runCatching { it.stop() } }
                 _state.update {
                     it.copy(
                         mode = OverlayMode.CapturingExpanded,
+                        activeApp = detectedApp,
+                        speechGroups = emptyList(),
                         errorMessage = "Download a TinyASR language pack first.",
                         isLoadingModel = false
                     )
@@ -159,7 +191,7 @@ class CaptionSessionController(
             slotB = resolvedB
             activeDialect = resolvedA
             segmentCommittedText = StringBuilder()
-            hasAnyCommittedText = false
+            groupHasCommittedText = false
             sessionStartedAtMillis = System.currentTimeMillis()
             sessionActive = true
 
@@ -177,8 +209,10 @@ class CaptionSessionController(
                     audioSource = initialSource,
                     isDetectingLanguage = shouldProbeCrossPack || (samePack && resolvedB != null),
                     isLoadingModel = true,
+                    activeApp = detectedApp,
                     detectedDialect = resolvedA,
                     alternateDialect = resolvedB,
+                    speechGroups = emptyList(),
                     statusMessage = "Loading model…",
                     isWatcherRunning = it.isWatcherRunning
                 )
@@ -264,7 +298,7 @@ class CaptionSessionController(
             }
 
             if (startedAudio) {
-                startElapsedTimer()
+                startSessionMonitorTimer()
             }
         }
     }
@@ -280,18 +314,9 @@ class CaptionSessionController(
         scope.launch {
             val newActive = alt
             val newAlt = current
-            // Commit any active composing text before switching models
-            val curComposing = _state.value.composingText
-            if (curComposing.isNotEmpty()) {
-                _state.update {
-                    it.copy(
-                        committedText = it.committedText + curComposing,
-                        composingText = ""
-                    )
-                }
-            }
+            finalizeActiveComposingGroup()
             segmentCommittedText = StringBuilder()
-            hasAnyCommittedText = _state.value.committedText.isNotEmpty()
+            groupHasCommittedText = false
 
             activeDialect = newActive
             _state.update {
@@ -337,9 +362,8 @@ class CaptionSessionController(
     }
 
     private fun stopInternalResources(saveToHistory: Boolean) {
-        val shouldSave = saveToHistory && autoSaveHistory && sessionActive
+        val shouldSave = saveToHistory && sessionActive
         val snapshot = _state.value
-        val startedAt = sessionStartedAtMillis
 
         sessionActive = false
         isProbingCrossPack = false
@@ -347,6 +371,8 @@ class CaptionSessionController(
         probeJob = null
         timerJob?.cancel()
         timerJob = null
+        noticeJob?.cancel()
+        noticeJob = null
         engineEventJob?.cancel()
         engineEventJob = null
 
@@ -354,22 +380,40 @@ class CaptionSessionController(
         engine.stopSession()
 
         if (shouldSave) {
-            val finalText = snapshot.fullText.trim()
-            val dialect = snapshot.detectedDialect
-            if (finalText.isNotEmpty() && dialect != null) {
-                historyStore.saveEntry(
-                    CaptionTranscriptEntry(
-                        text = finalText,
-                        detectedLangCode = dialect.variant.code,
-                        detectedLangLabel = dialect.variant.label,
-                        isRtl = dialect.variant.isRtl,
-                        source = snapshot.audioSource,
-                        startedAtMillis = startedAt,
-                        durationSeconds = snapshot.elapsedSeconds
-                    )
-                )
-            }
+            saveCurrentSnapshotToHistory(snapshot)
         }
+    }
+
+    private fun saveCurrentSnapshotToHistory(snapshot: CaptionOverlayState) {
+        if (!autoSaveHistory) return
+        val nonEmptyGroups = snapshot.speechGroups.filter { !it.isEmpty }
+        val finalText = SpeechGroupBuilder.flattenGroupsText(nonEmptyGroups)
+        val dialect = snapshot.detectedDialect
+        if (finalText.isEmpty() || dialect == null) return
+
+        val segmentEntries = nonEmptyGroups.map { g ->
+            SpeechSegmentEntry(
+                text = g.fullText.trim(),
+                startedAtMillis = g.startedAtMillis,
+                langCode = g.langCode,
+                isRtl = g.isRtl
+            )
+        }
+
+        historyStore.saveEntry(
+            CaptionTranscriptEntry(
+                text = finalText,
+                detectedLangCode = dialect.variant.code,
+                detectedLangLabel = dialect.variant.label,
+                isRtl = dialect.variant.isRtl,
+                source = snapshot.audioSource,
+                sourceAppPackage = snapshot.activeApp.packageName,
+                sourceAppLabel = snapshot.activeApp.displayName,
+                segments = segmentEntries,
+                startedAtMillis = sessionStartedAtMillis,
+                durationSeconds = snapshot.elapsedSeconds
+            )
+        )
     }
 
     private fun switchToMicFallback(reason: String) {
@@ -388,18 +432,23 @@ class CaptionSessionController(
             _state.update {
                 it.copy(
                     audioSource = AudioCaptureSource.MIC,
-                    statusMessage = reason,
                     errorMessage = null
                 )
             }
-            scope.launch {
-                delay(3_200L)
-                _state.update { cur ->
-                    if (cur.statusMessage == reason) cur.copy(statusMessage = null) else cur
-                }
-            }
+            flashStatus(reason)
         } else {
             _state.update { it.copy(errorMessage = "Audio capture unavailable: $reason") }
+        }
+    }
+
+    private fun flashStatus(message: String) {
+        noticeJob?.cancel()
+        _state.update { it.copy(statusMessage = message) }
+        noticeJob = scope.launch {
+            delay(2_600L)
+            _state.update { cur ->
+                if (cur.statusMessage == message) cur.copy(statusMessage = null) else cur
+            }
         }
     }
 
@@ -456,7 +505,7 @@ class CaptionSessionController(
         val runnerUp = if (winner == a) b else a
         activeDialect = winner
         segmentCommittedText = StringBuilder()
-        hasAnyCommittedText = false
+        groupHasCommittedText = false
 
         _state.update {
             it.copy(
@@ -467,7 +516,6 @@ class CaptionSessionController(
             )
         }
 
-        // Start live session with the winning dialect and replay captured audio so no words are lost
         engine.ensureModelLoaded(winner.pack.fileName)
         engine.startSession(winner.pack.fileName, winner.variant.code, winner.variant.code)
         val bufferedReplay: List<ShortArray>
@@ -496,6 +544,58 @@ class CaptionSessionController(
             engine.events.first { it is TinyAsrEngineEvent.SessionStopped }
         }
         return probeTranscriptBuffer.toString().trim()
+    }
+
+    private fun ensureActiveGroup(nowMillis: Long): SpeechGroup {
+        val dialect = activeDialect
+        val langCode = dialect?.variant?.code ?: "en"
+        val isRtl = dialect?.variant?.isRtl == true
+        val curGroups = _state.value.speechGroups
+        val last = curGroups.lastOrNull()
+
+        return if (
+            SpeechGroupBuilder.shouldStartNewGroup(
+                current = last,
+                nowMillis = nowMillis,
+                appPackage = currentApp.packageName,
+                langCode = langCode
+            )
+        ) {
+            segmentCommittedText = StringBuilder()
+            groupHasCommittedText = false
+            SpeechGroup(
+                appPackage = currentApp.packageName,
+                appLabel = currentApp.displayName,
+                langCode = langCode,
+                isRtl = isRtl,
+                startedAtMillis = nowMillis,
+                lastUpdatedMillis = nowMillis
+            )
+        } else {
+            last!!
+        }
+    }
+
+    private fun updateLatestGroup(newGroup: SpeechGroup, replaceLast: Boolean) {
+        _state.update { cur ->
+            val updated = if (replaceLast && cur.speechGroups.isNotEmpty()) {
+                cur.speechGroups.dropLast(1) + newGroup
+            } else {
+                (cur.speechGroups + newGroup).takeLast(MAX_VISIBLE_GROUPS)
+            }
+            cur.copy(speechGroups = updated, isDetectingLanguage = false)
+        }
+    }
+
+    private fun finalizeActiveComposingGroup() {
+        val cur = _state.value.speechGroups
+        val last = cur.lastOrNull() ?: return
+        if (last.composingText.isEmpty()) return
+        val finalized = last.copy(
+            committedText = last.committedText + last.composingText,
+            composingText = ""
+        )
+        _state.update { it.copy(speechGroups = cur.dropLast(1) + finalized) }
     }
 
     private fun subscribeToEngineEvents() {
@@ -543,6 +643,7 @@ class CaptionSessionController(
                     return@collect
                 }
 
+                val now = System.currentTimeMillis()
                 when (event) {
                     is TinyAsrEngineEvent.LanguageDetected -> {
                         val match = listOfNotNull(slotA, slotB).firstOrNull {
@@ -552,8 +653,11 @@ class CaptionSessionController(
                                     ignoreCase = true
                                 )
                         }
-                        if (match != null) {
+                        if (match != null && match != activeDialect) {
+                            finalizeActiveComposingGroup()
                             activeDialect = match
+                            segmentCommittedText = StringBuilder()
+                            groupHasCommittedText = false
                             val other = listOfNotNull(slotA, slotB).firstOrNull { it != match }
                             _state.update {
                                 it.copy(
@@ -566,19 +670,31 @@ class CaptionSessionController(
                     }
 
                     is TinyAsrEngineEvent.Partial -> {
+                        val curLast = _state.value.speechGroups.lastOrNull()
+                        val target = ensureActiveGroup(now)
+                        val isReplacing = curLast != null && curLast.id == target.id
                         val combined = TranscriptDeduplicator.formatWords(
                             words = event.openWords + event.tailWords,
-                            needsLeadingSpace = hasAnyCommittedText,
+                            needsLeadingSpace = if (isReplacing) groupHasCommittedText else false,
                             autoPunctuation = autoPunctuation,
                             autoCapitalize = autoCapitalize
                         )
-                        _state.update { it.copy(composingText = combined, isDetectingLanguage = false) }
+                        updateLatestGroup(
+                            newGroup = target.copy(
+                                composingText = combined,
+                                lastUpdatedMillis = now
+                            ),
+                            replaceLast = isReplacing
+                        )
                     }
 
                     is TinyAsrEngineEvent.Commit -> {
+                        val curLast = _state.value.speechGroups.lastOrNull()
+                        val target = ensureActiveGroup(now)
+                        val isReplacing = curLast != null && curLast.id == target.id
                         val raw = TranscriptDeduplicator.formatWords(
                             words = event.words,
-                            needsLeadingSpace = hasAnyCommittedText,
+                            needsLeadingSpace = if (isReplacing) groupHasCommittedText else false,
                             autoPunctuation = autoPunctuation,
                             autoCapitalize = autoCapitalize
                         )
@@ -588,21 +704,28 @@ class CaptionSessionController(
                         )
                         if (text.isNotEmpty()) {
                             segmentCommittedText.append(text)
-                            hasAnyCommittedText = true
-                            _state.update {
-                                it.copy(
-                                    committedText = it.committedText + text,
+                            groupHasCommittedText = true
+                            updateLatestGroup(
+                                newGroup = target.copy(
+                                    committedText = target.committedText + text,
                                     composingText = "",
-                                    isDetectingLanguage = false
-                                )
-                            }
-                        } else {
-                            _state.update { it.copy(composingText = "") }
+                                    lastUpdatedMillis = now
+                                ),
+                                replaceLast = isReplacing
+                            )
+                        } else if (isReplacing) {
+                            updateLatestGroup(
+                                newGroup = target.copy(composingText = "", lastUpdatedMillis = now),
+                                replaceLast = true
+                            )
                         }
                     }
 
                     is TinyAsrEngineEvent.Replace -> {
-                        val hadPriorBeforeSegment = hasAnyCommittedText && segmentCommittedText.isEmpty()
+                        val curLast = _state.value.speechGroups.lastOrNull()
+                        val target = ensureActiveGroup(now)
+                        val isReplacing = curLast != null && curLast.id == target.id
+                        val hadPriorBeforeSegment = isReplacing && groupHasCommittedText && segmentCommittedText.isEmpty()
                         val fullSegmentText = TranscriptDeduplicator.formatWords(
                             words = event.words,
                             needsLeadingSpace = hadPriorBeforeSegment,
@@ -611,20 +734,24 @@ class CaptionSessionController(
                         )
                         val prevText = segmentCommittedText.toString()
                         if (fullSegmentText != prevText) {
-                            val existing = _state.value.committedText
+                            val existing = if (isReplacing) target.committedText else ""
                             val keepCount = (existing.length - prevText.length).coerceAtLeast(0)
                             val updated = existing.take(keepCount) + fullSegmentText
                             segmentCommittedText = StringBuilder(fullSegmentText)
-                            if (fullSegmentText.isNotEmpty()) hasAnyCommittedText = true
-                            _state.update {
-                                it.copy(
+                            if (fullSegmentText.isNotEmpty()) groupHasCommittedText = true
+                            updateLatestGroup(
+                                newGroup = target.copy(
                                     committedText = updated,
                                     composingText = "",
-                                    isDetectingLanguage = false
-                                )
-                            }
-                        } else {
-                            _state.update { it.copy(composingText = "") }
+                                    lastUpdatedMillis = now
+                                ),
+                                replaceLast = isReplacing
+                            )
+                        } else if (isReplacing) {
+                            updateLatestGroup(
+                                newGroup = target.copy(composingText = "", lastUpdatedMillis = now),
+                                replaceLast = true
+                            )
                         }
                     }
 
@@ -642,17 +769,42 @@ class CaptionSessionController(
         }
     }
 
-    private fun startElapsedTimer() {
+    private fun startSessionMonitorTimer() {
         timerJob?.cancel()
         timerJob = scope.launch {
             while (sessionActive) {
                 delay(1_000L)
-                _state.update { it.copy(elapsedSeconds = it.elapsedSeconds + 1) }
+                if (!sessionActive) break
+
+                val detected = ForegroundAppDetector.detectCurrentApp(context)
+                if (SpeechGroupBuilder.shouldClearForAppSwitch(currentApp.packageName, detected.packageName)) {
+                    // Save previous app's transcript & auto-clear the popup for the newly opened app
+                    saveCurrentSnapshotToHistory(_state.value)
+                    currentApp = detected
+                    segmentCommittedText = StringBuilder()
+                    groupHasCommittedText = false
+                    sessionStartedAtMillis = System.currentTimeMillis()
+                    _state.update {
+                        it.copy(
+                            activeApp = detected,
+                            speechGroups = emptyList(),
+                            elapsedSeconds = 0
+                        )
+                    }
+                    flashStatus("Switched to ${detected.displayName} • Cleared")
+                } else {
+                    if (currentApp.packageName.isBlank() && detected.packageName.isNotBlank()) {
+                        currentApp = detected
+                        _state.update { it.copy(activeApp = detected) }
+                    }
+                    _state.update { it.copy(elapsedSeconds = it.elapsedSeconds + 1) }
+                }
             }
         }
     }
 
     companion object {
         private const val CROSS_PACK_PROBE_SAMPLES = 16_000 * 2 + 9_600 // ~2.6s @ 16kHz
+        private const val MAX_VISIBLE_GROUPS = 24
     }
 }

@@ -211,6 +211,9 @@ class CaptionOverlayService :
                         onSwitchDialect = {
                             app.captionController.switchDialectManually()
                         },
+                        onClearSession = {
+                            app.captionController.clearCurrentSessionText()
+                        },
                         onCopy = {
                             app.captionController.copyTranscript()
                         },
