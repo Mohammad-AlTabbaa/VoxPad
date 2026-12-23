@@ -4,9 +4,16 @@ import android.content.Context
 import androidx.test.core.app.ApplicationProvider
 import com.example.asr.TinyAsrWord
 import com.example.asr.TranscriptDeduplicator
+import com.example.captions.DialectAutoDetector
+import com.example.captions.ResolvedDialect
+import com.example.data.AudioCaptureSource
+import com.example.data.CaptionTranscriptEntry
+import com.example.data.ModelInstallState
 import com.example.data.TinyAsrCatalog
+import com.example.data.TranscriptHistoryCodec
 import com.example.data.UserPreferences
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -82,5 +89,108 @@ class ExampleRobolectricTest {
     assertEquals(1.0f, prefs.keyboardHeightScale, 0.001f)
     assertEquals("en", prefs.switchSlotALangCode)
     assertEquals("ar", prefs.switchSlotBLangCode)
+    assertFalse(prefs.audioWatcherEnabled)
+    assertTrue(prefs.autoPromptOnPlayback)
+    assertTrue(prefs.preferInternalAudio)
+    assertTrue(prefs.autoSaveHistory)
+  }
+
+  @Test
+  fun `dialect auto detector picks matching script between slot A and B`() {
+    val enPack = TinyAsrCatalog.builtInPacks.first { it.id == "en-ru-uk" }
+    val arPack = TinyAsrCatalog.builtInPacks.first { it.id == "ar" }
+    val slotA = ResolvedDialect(enPack, enPack.variants.first { it.code == "en" })
+    val slotB = ResolvedDialect(arPack, arPack.variants.first { it.code == "ar" })
+
+    val arabicWinner = DialectAutoDetector.selectWinner(
+      slotA = slotA,
+      transcriptA = "aa aa aa aa",
+      slotB = slotB,
+      transcriptB = "مرحبا كيف حالك اليوم"
+    )
+    assertEquals("ar", arabicWinner.variant.code)
+
+    val englishWinner = DialectAutoDetector.selectWinner(
+      slotA = slotA,
+      transcriptA = "Welcome back to our offline demo",
+      slotB = slotB,
+      transcriptB = "وا"
+    )
+    assertEquals("en", englishWinner.variant.code)
+  }
+
+  @Test
+  fun `dialect auto detector resolves configured switch pair only`() {
+    val enPack = TinyAsrCatalog.builtInPacks.first { it.id == "en-ru-uk" }
+    val frPack = TinyAsrCatalog.builtInPacks.first { it.id == "fr-de" }
+    val arPack = TinyAsrCatalog.builtInPacks.first { it.id == "ar" }
+    val states = mapOf(
+      enPack.id to ModelInstallState.Downloaded("/tmp/en.tzf", 10_000L),
+      frPack.id to ModelInstallState.Downloaded("/tmp/fr.tzf", 10_000L),
+      arPack.id to ModelInstallState.Downloaded("/tmp/ar.tzf", 10_000L)
+    )
+    val prefs = UserPreferences(
+      switchSlotAModelId = "en-ru-uk",
+      switchSlotALangCode = "ru",
+      switchSlotBModelId = "fr-de",
+      switchSlotBLangCode = "fr"
+    )
+    val (a, b) = DialectAutoDetector.resolveLanguagePair(TinyAsrCatalog.builtInPacks, states, prefs)
+    assertEquals("ru", a?.variant?.code)
+    assertEquals("fr", b?.variant?.code)
+  }
+
+  @Test
+  fun `transcript history codec roundtrips filters and caps at 200 entries`() {
+    val e1 = CaptionTranscriptEntry(
+      id = "1",
+      text = "Hello from a video clip",
+      detectedLangCode = "en",
+      detectedLangLabel = "English",
+      isRtl = false,
+      source = AudioCaptureSource.INTERNAL,
+      startedAtMillis = 2_000L,
+      durationSeconds = 12
+    )
+    val e2 = CaptionTranscriptEntry(
+      id = "2",
+      text = "رسالة صوتية جديدة",
+      detectedLangCode = "ar",
+      detectedLangLabel = "Arabic (MSA)",
+      isRtl = true,
+      source = AudioCaptureSource.MIC,
+      startedAtMillis = 1_000L,
+      durationSeconds = 8
+    )
+
+    val serialized = TranscriptHistoryCodec.serialize(listOf(e1, e2))
+    val restored = TranscriptHistoryCodec.deserialize(serialized)
+    assertEquals(2, restored.size)
+    assertEquals("1", restored[0].id)
+    assertEquals(AudioCaptureSource.MIC, restored[1].source)
+    assertTrue(restored[1].isRtl)
+
+    val onlyArabic = TranscriptHistoryCodec.filterEntries(restored, query = "", langFilterCode = "ar")
+    assertEquals(1, onlyArabic.size)
+    assertEquals("2", onlyArabic[0].id)
+
+    val searchHit = TranscriptHistoryCodec.filterEntries(restored, query = "video", langFilterCode = null)
+    assertEquals(1, searchHit.size)
+    assertEquals("1", searchHit[0].id)
+
+    var capped = emptyList<CaptionTranscriptEntry>()
+    for (i in 1..210) {
+      capped = TranscriptHistoryCodec.prependCapped(
+        capped,
+        CaptionTranscriptEntry(
+          id = "id_$i",
+          text = "Sample $i",
+          detectedLangCode = "en",
+          detectedLangLabel = "English"
+        )
+      )
+    }
+    assertEquals(TranscriptHistoryCodec.MAX_ENTRIES, capped.size)
+    assertEquals("id_210", capped.first().id)
   }
 }

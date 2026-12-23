@@ -16,8 +16,9 @@ android {
     applicationId = "com.aistudio.voxpad.kxmpzq"
     minSdk = 24
     targetSdk = 36
-    versionCode = 1
-    versionName = "1.0"
+    val ciRunNumber = System.getenv("GITHUB_RUN_NUMBER")?.toIntOrNull() ?: 0
+    versionCode = ciRunNumber + 2
+    versionName = if (ciRunNumber > 0) "1.0.$ciRunNumber" else "1.0"
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
   }

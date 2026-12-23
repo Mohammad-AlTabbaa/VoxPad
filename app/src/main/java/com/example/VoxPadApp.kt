@@ -4,8 +4,10 @@ import android.app.Application
 import com.example.asr.AudioCaptureController
 import com.example.asr.DictationCoordinator
 import com.example.asr.TinyAsrWasmEngine
+import com.example.captions.CaptionSessionController
 import com.example.data.ModelCatalogRepository
 import com.example.data.SettingsPreferences
+import com.example.data.TranscriptHistoryStore
 
 class VoxPadApp : Application() {
 
@@ -13,6 +15,9 @@ class VoxPadApp : Application() {
         private set
 
     lateinit var repository: ModelCatalogRepository
+        private set
+
+    lateinit var historyStore: TranscriptHistoryStore
         private set
 
     lateinit var wasmEngine: TinyAsrWasmEngine
@@ -24,10 +29,14 @@ class VoxPadApp : Application() {
     lateinit var dictationCoordinator: DictationCoordinator
         private set
 
+    lateinit var captionController: CaptionSessionController
+        private set
+
     override fun onCreate() {
         super.onCreate()
         preferences = SettingsPreferences(this)
         repository = ModelCatalogRepository(this, preferences)
+        historyStore = TranscriptHistoryStore(this)
         wasmEngine = TinyAsrWasmEngine(this, repository.modelsDir)
         audioCapture = AudioCaptureController(this)
         dictationCoordinator = DictationCoordinator(
@@ -35,6 +44,14 @@ class VoxPadApp : Application() {
             audioCapture = audioCapture,
             repository = repository,
             preferences = preferences
+        )
+        captionController = CaptionSessionController(
+            context = this,
+            engine = wasmEngine,
+            dictationCoordinator = dictationCoordinator,
+            repository = repository,
+            preferences = preferences,
+            historyStore = historyStore
         )
     }
 }

@@ -1,15 +1,26 @@
 package com.example.ui
 
+import android.Manifest
 import android.app.Application
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.ComponentName
+import android.content.Context
+import android.content.pm.PackageManager
 import android.net.Uri
+import android.os.Build
 import android.provider.Settings
 import android.view.inputmethod.InputMethodManager
+import androidx.core.content.ContextCompat
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.VoxPadApp
 import com.example.asr.DictationStatus
 import com.example.asr.TranscriptAction
+import com.example.captions.CaptionOverlayService
+import com.example.captions.CaptionOverlayState
+import com.example.captions.MediaProjectionConsentActivity
+import com.example.data.CaptionTranscriptEntry
 import com.example.data.LanguageVariant
 import com.example.data.ModelInstallState
 import com.example.data.TinyAsrModelPack
@@ -25,7 +36,9 @@ import kotlinx.coroutines.launch
 data class SystemSetupStatus(
     val hasMicPermission: Boolean = false,
     val isImeEnabled: Boolean = false,
-    val isImeSelected: Boolean = false
+    val isImeSelected: Boolean = false,
+    val hasOverlayPermission: Boolean = false,
+    val hasNotificationPermission: Boolean = true
 )
 
 data class SandboxTranscriptState(
@@ -42,6 +55,8 @@ class VoxPadViewModel(application: Application) : AndroidViewModel(application) 
     private val repository = app.repository
     private val preferences = app.preferences
     private val coordinator = app.dictationCoordinator
+    private val historyStore = app.historyStore
+    private val captionController = app.captionController
 
     val userPreferences: StateFlow<UserPreferences> = preferences.preferencesFlow
         .stateIn(viewModelScope, SharingStarted.Eagerly, UserPreferences())
@@ -52,6 +67,8 @@ class VoxPadViewModel(application: Application) : AndroidViewModel(application) 
     val activePack: StateFlow<TinyAsrModelPack?> = coordinator.activePack
     val activeVariant: StateFlow<LanguageVariant?> = coordinator.activeVariant
     val engineReady: StateFlow<Boolean> = app.wasmEngine.engineReady
+    val historyEntries: StateFlow<List<CaptionTranscriptEntry>> = historyStore.entries
+    val captionState: StateFlow<CaptionOverlayState> = captionController.state
 
     private val _systemStatus = MutableStateFlow(SystemSetupStatus())
     val systemStatus: StateFlow<SystemSetupStatus> = _systemStatus.asStateFlow()
@@ -111,10 +128,22 @@ class VoxPadViewModel(application: Application) : AndroidViewModel(application) 
         val isSelected = defaultIme == expectedComponent.flattenToShortString() ||
             defaultIme == expectedComponent.flattenToString()
 
+        val hasOverlay = CaptionOverlayService.canDrawOverlays(app)
+        val hasNotif = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            ContextCompat.checkSelfPermission(
+                app,
+                Manifest.permission.POST_NOTIFICATIONS
+            ) == PackageManager.PERMISSION_GRANTED
+        } else {
+            true
+        }
+
         _systemStatus.value = SystemSetupStatus(
             hasMicPermission = coordinator.hasMicPermission(),
             isImeEnabled = isEnabled,
-            isImeSelected = isSelected
+            isImeSelected = isSelected,
+            hasOverlayPermission = hasOverlay,
+            hasNotificationPermission = hasNotif
         )
     }
 
@@ -162,6 +191,65 @@ class VoxPadViewModel(application: Application) : AndroidViewModel(application) 
         viewModelScope.launch {
             preferences.setKeyboardHeightScale(scale)
         }
+    }
+
+    fun setAudioWatcherEnabled(enabled: Boolean) {
+        viewModelScope.launch {
+            preferences.setAudioWatcherEnabled(enabled)
+            if (enabled) {
+                if (!CaptionOverlayService.canDrawOverlays(app)) {
+                    _statusBanner.value = "Grant Display over other apps to show caption popups."
+                }
+                runCatching { CaptionOverlayService.startWatcher(app) }
+                    .onFailure { _statusBanner.value = it.message ?: "Could not start Audio Watcher." }
+            } else {
+                runCatching { CaptionOverlayService.stopWatcher(app) }
+            }
+        }
+    }
+
+    fun openCaptionPopupNow() {
+        if (!CaptionOverlayService.canDrawOverlays(app)) {
+            _statusBanner.value = "Grant Display over other apps first."
+            return
+        }
+        if (!coordinator.hasMicPermission()) {
+            _statusBanner.value = "Grant Microphone access first."
+            return
+        }
+        runCatching {
+            CaptionOverlayService.startWatcher(app)
+            app.startActivity(MediaProjectionConsentActivity.createIntent(app))
+        }.onFailure {
+            _statusBanner.value = it.message ?: "Unable to launch caption popup."
+        }
+    }
+
+    fun setAutoPromptOnPlayback(enabled: Boolean) {
+        viewModelScope.launch { preferences.setAutoPromptOnPlayback(enabled) }
+    }
+
+    fun setPreferInternalAudio(enabled: Boolean) {
+        viewModelScope.launch { preferences.setPreferInternalAudio(enabled) }
+    }
+
+    fun setAutoSaveHistory(enabled: Boolean) {
+        viewModelScope.launch { preferences.setAutoSaveHistory(enabled) }
+    }
+
+    fun copyHistoryEntry(entry: CaptionTranscriptEntry) {
+        val cm = app.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+        cm?.setPrimaryClip(ClipData.newPlainText("VoxPad Transcript", entry.text))
+        _statusBanner.value = "Transcript copied to clipboard."
+    }
+
+    fun deleteHistoryEntry(id: String) {
+        historyStore.deleteEntry(id)
+    }
+
+    fun clearAllHistory() {
+        historyStore.clearAll()
+        _statusBanner.value = "Transcript history cleared."
     }
 
     fun downloadModel(pack: TinyAsrModelPack) {

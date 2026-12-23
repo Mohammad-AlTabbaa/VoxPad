@@ -3,6 +3,7 @@ package com.example
 import android.Manifest
 import android.content.Intent
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
 import android.view.inputmethod.InputMethodManager
@@ -20,9 +21,11 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Download
+import androidx.compose.material.icons.outlined.History
 import androidx.compose.material.icons.outlined.Mic
 import androidx.compose.material.icons.outlined.Tune
 import androidx.compose.material.icons.rounded.Download
+import androidx.compose.material.icons.rounded.History
 import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material3.AlertDialog
@@ -57,8 +60,10 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
+import com.example.captions.DialectAutoDetector
 import com.example.data.ModelInstallState
 import com.example.ui.VoxPadViewModel
+import com.example.ui.screens.HistoryScreen
 import com.example.ui.screens.ModelsScreen
 import com.example.ui.screens.SetupAndSandboxScreen
 import com.example.ui.screens.SettingsScreen
@@ -66,27 +71,57 @@ import com.example.ui.theme.VoxPadTheme
 
 private enum class VoxPadTab(val labelRes: Int) {
     Setup(R.string.nav_setup),
+    History(R.string.nav_history),
     Models(R.string.nav_models),
     Preferences(R.string.nav_settings)
 }
 
 class MainActivity : ComponentActivity() {
+    private var requestedTabState = mutableStateOf<VoxPadTab?>(null)
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        handleIncomingTabIntent(intent)
         enableEdgeToEdge()
         setContent {
             val viewModel: VoxPadViewModel = viewModel()
             val prefs by viewModel.userPreferences.collectAsStateWithLifecycle()
+            val requestedTab by requestedTabState
 
             VoxPadTheme(dynamicColor = prefs.dynamicColor) {
-                VoxPadRootApp(viewModel = viewModel)
+                VoxPadRootApp(
+                    viewModel = viewModel,
+                    requestedTab = requestedTab,
+                    onConsumeRequestedTab = { requestedTabState.value = null }
+                )
             }
         }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleIncomingTabIntent(intent)
+    }
+
+    private fun handleIncomingTabIntent(intent: Intent?) {
+        if (intent?.getStringExtra(EXTRA_OPEN_TAB) == TAB_HISTORY) {
+            requestedTabState.value = VoxPadTab.History
+        }
+    }
+
+    companion object {
+        const val EXTRA_OPEN_TAB = "extra_open_tab"
+        const val TAB_HISTORY = "history"
     }
 }
 
 @Composable
-private fun VoxPadRootApp(viewModel: VoxPadViewModel) {
+private fun VoxPadRootApp(
+    viewModel: VoxPadViewModel,
+    requestedTab: VoxPadTab?,
+    onConsumeRequestedTab: () -> Unit
+) {
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
 
@@ -100,16 +135,31 @@ private fun VoxPadRootApp(viewModel: VoxPadViewModel) {
     val sandbox by viewModel.sandbox.collectAsStateWithLifecycle()
     val engineReady by viewModel.engineReady.collectAsStateWithLifecycle()
     val banner by viewModel.statusBanner.collectAsStateWithLifecycle()
+    val historyEntries by viewModel.historyEntries.collectAsStateWithLifecycle()
+    val captionState by viewModel.captionState.collectAsStateWithLifecycle()
 
     var currentTab by remember { mutableStateOf(VoxPadTab.Setup) }
     var pendingImportUri by remember { mutableStateOf<Uri?>(null) }
     val snackbarHostState = remember { SnackbarHostState() }
+
+    LaunchedEffect(requestedTab) {
+        if (requestedTab != null) {
+            currentTab = requestedTab
+            onConsumeRequestedTab()
+        }
+    }
 
     BackHandler(enabled = currentTab != VoxPadTab.Setup) {
         currentTab = VoxPadTab.Setup
     }
 
     val micPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) {
+        viewModel.refreshSystemStatus()
+    }
+
+    val notifPermissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission()
     ) {
         viewModel.refreshSystemStatus()
@@ -143,6 +193,9 @@ private fun VoxPadRootApp(viewModel: VoxPadViewModel) {
     }
 
     val hasDownloadedModel = installStates.values.any { it is ModelInstallState.Downloaded }
+    val (slotADialect, slotBDialect) = remember(allPacks, installStates, prefs) {
+        DialectAutoDetector.resolveLanguagePair(allPacks, installStates, prefs)
+    }
 
     BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
         val useNavRail = maxWidth >= 680.dp
@@ -157,6 +210,7 @@ private fun VoxPadRootApp(viewModel: VoxPadViewModel) {
                             val selected = currentTab == tab
                             val icon = when (tab) {
                                 VoxPadTab.Setup -> if (selected) Icons.Rounded.Mic else Icons.Outlined.Mic
+                                VoxPadTab.History -> if (selected) Icons.Rounded.History else Icons.Outlined.History
                                 VoxPadTab.Models -> if (selected) Icons.Rounded.Download else Icons.Outlined.Download
                                 VoxPadTab.Preferences -> if (selected) Icons.Rounded.Tune else Icons.Outlined.Tune
                             }
@@ -183,6 +237,7 @@ private fun VoxPadRootApp(viewModel: VoxPadViewModel) {
                             val selected = currentTab == tab
                             val icon = when (tab) {
                                 VoxPadTab.Setup -> if (selected) Icons.Rounded.Mic else Icons.Outlined.Mic
+                                VoxPadTab.History -> if (selected) Icons.Rounded.History else Icons.Outlined.History
                                 VoxPadTab.Models -> if (selected) Icons.Rounded.Download else Icons.Outlined.Download
                                 VoxPadTab.Preferences -> if (selected) Icons.Rounded.Tune else Icons.Outlined.Tune
                             }
@@ -206,6 +261,24 @@ private fun VoxPadRootApp(viewModel: VoxPadViewModel) {
                         activeVariant = activeVariant,
                         dictationStatus = dictationStatus,
                         sandbox = sandbox,
+                        audioWatcherEnabled = prefs.audioWatcherEnabled,
+                        isWatcherRunning = captionState.isWatcherRunning,
+                        slotALabel = slotADialect?.shortCode ?: prefs.switchSlotALangCode.uppercase(),
+                        slotBLabel = slotBDialect?.shortCode ?: prefs.switchSlotBLangCode.uppercase(),
+                        onToggleAudioWatcher = { enabled -> viewModel.setAudioWatcherEnabled(enabled) },
+                        onRequestOverlayPermission = {
+                            val intent = Intent(
+                                Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                                Uri.parse("package:${context.packageName}")
+                            )
+                            context.startActivity(intent)
+                        },
+                        onRequestNotificationPermission = {
+                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                                notifPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                            }
+                        },
+                        onOpenCaptionPopupNow = { viewModel.openCaptionPopupNow() },
                         onRequestMicPermission = {
                             micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
                         },
@@ -222,6 +295,13 @@ private fun VoxPadRootApp(viewModel: VoxPadViewModel) {
                         onSandboxTextChange = { viewModel.updateSandboxManualText(it) },
                         onClearSandbox = { viewModel.clearSandbox() },
                         onDismissError = { viewModel.clearError() }
+                    )
+
+                    VoxPadTab.History -> HistoryScreen(
+                        entries = historyEntries,
+                        onCopyEntry = { viewModel.copyHistoryEntry(it) },
+                        onDeleteEntry = { viewModel.deleteHistoryEntry(it) },
+                        onClearAll = { viewModel.clearAllHistory() }
                     )
 
                     VoxPadTab.Models -> ModelsScreen(
@@ -259,7 +339,10 @@ private fun VoxPadRootApp(viewModel: VoxPadViewModel) {
                         onAutoCapitalizeChange = { viewModel.setAutoCapitalize(it) },
                         onHapticsChange = { viewModel.setHapticsEnabled(it) },
                         onPushToTalkChange = { viewModel.setPushToTalkMode(it) },
-                        onDynamicColorChange = { viewModel.setDynamicColor(it) }
+                        onDynamicColorChange = { viewModel.setDynamicColor(it) },
+                        onAutoPromptOnPlaybackChange = { viewModel.setAutoPromptOnPlayback(it) },
+                        onPreferInternalAudioChange = { viewModel.setPreferInternalAudio(it) },
+                        onAutoSaveHistoryChange = { viewModel.setAutoSaveHistory(it) }
                     )
                 }
             }

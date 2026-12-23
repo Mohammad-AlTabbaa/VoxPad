@@ -26,6 +26,10 @@ data class UserPreferences(
     val hapticsEnabled: Boolean = true,
     val pushToTalkMode: Boolean = false,
     val dynamicColor: Boolean = true,
+    val audioWatcherEnabled: Boolean = false,
+    val autoPromptOnPlayback: Boolean = true,
+    val preferInternalAudio: Boolean = true,
+    val autoSaveHistory: Boolean = true,
     val customModelsJson: String = "[]"
 )
 
@@ -44,6 +48,10 @@ class SettingsPreferences(private val context: Context) {
         val HAPTICS_ENABLED = booleanPreferencesKey("haptics_enabled")
         val PUSH_TO_TALK = booleanPreferencesKey("push_to_talk")
         val DYNAMIC_COLOR = booleanPreferencesKey("dynamic_color")
+        val AUDIO_WATCHER_ENABLED = booleanPreferencesKey("audio_watcher_enabled")
+        val AUTO_PROMPT_ON_PLAYBACK = booleanPreferencesKey("auto_prompt_on_playback")
+        val PREFER_INTERNAL_AUDIO = booleanPreferencesKey("prefer_internal_audio")
+        val AUTO_SAVE_HISTORY = booleanPreferencesKey("auto_save_history")
         val CUSTOM_MODELS_JSON = stringPreferencesKey("custom_models_json")
     }
 
@@ -61,6 +69,10 @@ class SettingsPreferences(private val context: Context) {
             hapticsEnabled = prefs[Keys.HAPTICS_ENABLED] ?: true,
             pushToTalkMode = prefs[Keys.PUSH_TO_TALK] ?: false,
             dynamicColor = prefs[Keys.DYNAMIC_COLOR] ?: true,
+            audioWatcherEnabled = prefs[Keys.AUDIO_WATCHER_ENABLED] ?: false,
+            autoPromptOnPlayback = prefs[Keys.AUTO_PROMPT_ON_PLAYBACK] ?: true,
+            preferInternalAudio = prefs[Keys.PREFER_INTERNAL_AUDIO] ?: true,
+            autoSaveHistory = prefs[Keys.AUTO_SAVE_HISTORY] ?: true,
             customModelsJson = prefs[Keys.CUSTOM_MODELS_JSON] ?: "[]"
         )
     }
@@ -110,6 +122,22 @@ class SettingsPreferences(private val context: Context) {
 
     suspend fun setDynamicColor(enabled: Boolean) {
         context.dataStore.edit { it[Keys.DYNAMIC_COLOR] = enabled }
+    }
+
+    suspend fun setAudioWatcherEnabled(enabled: Boolean) {
+        context.dataStore.edit { it[Keys.AUDIO_WATCHER_ENABLED] = enabled }
+    }
+
+    suspend fun setAutoPromptOnPlayback(enabled: Boolean) {
+        context.dataStore.edit { it[Keys.AUTO_PROMPT_ON_PLAYBACK] = enabled }
+    }
+
+    suspend fun setPreferInternalAudio(enabled: Boolean) {
+        context.dataStore.edit { it[Keys.PREFER_INTERNAL_AUDIO] = enabled }
+    }
+
+    suspend fun setAutoSaveHistory(enabled: Boolean) {
+        context.dataStore.edit { it[Keys.AUTO_SAVE_HISTORY] = enabled }
     }
 
     suspend fun setCustomModelsJson(json: String) {

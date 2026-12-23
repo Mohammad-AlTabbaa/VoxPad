@@ -61,6 +61,9 @@ fun SettingsScreen(
     onHapticsChange: (Boolean) -> Unit,
     onPushToTalkChange: (Boolean) -> Unit,
     onDynamicColorChange: (Boolean) -> Unit,
+    onAutoPromptOnPlaybackChange: (Boolean) -> Unit,
+    onPreferInternalAudioChange: (Boolean) -> Unit,
+    onAutoSaveHistoryChange: (Boolean) -> Unit,
     modifier: Modifier = Modifier
 ) {
     val downloadedModels = installStates.values.filterIsInstance<ModelInstallState.Downloaded>()
@@ -265,6 +268,45 @@ fun SettingsScreen(
                             checked = preferences.dynamicColor,
                             testTag = "pref_dynamic_color",
                             onCheckedChange = onDynamicColorChange
+                        )
+                    }
+                }
+            }
+
+            // Live Audio Captions Popup Preferences
+            item {
+                ElevatedCard(
+                    shape = RoundedCornerShape(20.dp),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(modifier = Modifier.fillMaxWidth()) {
+                        Text(
+                            text = "Live Audio Captions",
+                            style = MaterialTheme.typography.titleMedium,
+                            modifier = Modifier.padding(start = 16.dp, top = 16.dp, end = 16.dp)
+                        )
+                        PreferenceToggleRow(
+                            title = "Auto-Prompt on Playback",
+                            subtitle = "Show a floating transcribe pill when a video or voice message starts playing.",
+                            checked = preferences.autoPromptOnPlayback,
+                            testTag = "pref_auto_prompt_playback",
+                            onCheckedChange = onAutoPromptOnPlaybackChange
+                        )
+                        HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp))
+                        PreferenceToggleRow(
+                            title = "Prefer Internal Audio",
+                            subtitle = "Capture app audio directly on Android 10+ and fall back to the mic if blocked.",
+                            checked = preferences.preferInternalAudio,
+                            testTag = "pref_prefer_internal_audio",
+                            onCheckedChange = onPreferInternalAudioChange
+                        )
+                        HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp))
+                        PreferenceToggleRow(
+                            title = "Save Transcripts to History",
+                            subtitle = "Keep finished caption sessions offline in the History tab.",
+                            checked = preferences.autoSaveHistory,
+                            testTag = "pref_auto_save_history",
+                            onCheckedChange = onAutoSaveHistoryChange
                         )
                     }
                 }

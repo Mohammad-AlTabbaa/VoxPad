@@ -22,9 +22,13 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.DeleteSweep
 import androidx.compose.material.icons.rounded.Download
+import androidx.compose.material.icons.rounded.GraphicEq
 import androidx.compose.material.icons.rounded.Keyboard
 import androidx.compose.material.icons.rounded.Language
+import androidx.compose.material.icons.rounded.Layers
 import androidx.compose.material.icons.rounded.Mic
+import androidx.compose.material.icons.rounded.Notifications
+import androidx.compose.material.icons.rounded.OpenInNew
 import androidx.compose.material.icons.rounded.RadioButtonUnchecked
 import androidx.compose.material.icons.rounded.Stop
 import androidx.compose.material3.AssistChip
@@ -37,8 +41,10 @@ import androidx.compose.material3.FilledTonalIconButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButtonDefaults
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.minimumInteractiveComponentSize
@@ -72,6 +78,14 @@ fun SetupAndSandboxScreen(
     activeVariant: LanguageVariant?,
     dictationStatus: DictationStatus,
     sandbox: SandboxTranscriptState,
+    audioWatcherEnabled: Boolean,
+    isWatcherRunning: Boolean,
+    slotALabel: String,
+    slotBLabel: String,
+    onToggleAudioWatcher: (Boolean) -> Unit,
+    onRequestOverlayPermission: () -> Unit,
+    onRequestNotificationPermission: () -> Unit,
+    onOpenCaptionPopupNow: () -> Unit,
     onRequestMicPermission: () -> Unit,
     onOpenImeSettings: () -> Unit,
     onShowImePicker: () -> Unit,
@@ -152,6 +166,21 @@ fun SetupAndSandboxScreen(
             }
 
             item {
+                AudioCaptionWatcherCard(
+                    systemStatus = systemStatus,
+                    hasDownloadedModel = hasDownloadedModel,
+                    watcherEnabled = audioWatcherEnabled,
+                    isWatcherRunning = isWatcherRunning,
+                    slotALabel = slotALabel,
+                    slotBLabel = slotBLabel,
+                    onToggleWatcher = onToggleAudioWatcher,
+                    onRequestOverlay = onRequestOverlayPermission,
+                    onRequestNotifications = onRequestNotificationPermission,
+                    onOpenNow = onOpenCaptionPopupNow
+                )
+            }
+
+            item {
                 SandboxDictationCard(
                     hasMicPermission = systemStatus.hasMicPermission,
                     hasModel = activePack != null,
@@ -169,6 +198,178 @@ fun SetupAndSandboxScreen(
             }
 
             item { Spacer(modifier = Modifier.height(12.dp)) }
+        }
+    }
+}
+
+@Composable
+private fun AudioCaptionWatcherCard(
+    systemStatus: SystemSetupStatus,
+    hasDownloadedModel: Boolean,
+    watcherEnabled: Boolean,
+    isWatcherRunning: Boolean,
+    slotALabel: String,
+    slotBLabel: String,
+    onToggleWatcher: (Boolean) -> Unit,
+    onRequestOverlay: () -> Unit,
+    onRequestNotifications: () -> Unit,
+    onOpenNow: () -> Unit
+) {
+    val canStart = systemStatus.hasMicPermission && systemStatus.hasOverlayPermission && hasDownloadedModel
+    ElevatedCard(
+        shape = RoundedCornerShape(22.dp),
+        colors = CardDefaults.elevatedCardColors(
+            containerColor = if (isWatcherRunning) {
+                MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.42f)
+            } else {
+                MaterialTheme.colorScheme.surface
+            }
+        ),
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("audio_watcher_card")
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Surface(
+                        shape = CircleShape,
+                        color = MaterialTheme.colorScheme.primaryContainer,
+                        modifier = Modifier.size(40.dp)
+                    ) {
+                        Box(contentAlignment = Alignment.Center) {
+                            Icon(
+                                imageVector = Icons.Rounded.GraphicEq,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.size(22.dp)
+                            )
+                        }
+                    }
+                    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Text(
+                            text = stringResource(R.string.captions_watcher_title),
+                            style = MaterialTheme.typography.titleMedium
+                        )
+                        Text(
+                            text = "Auto-detects $slotALabel ⇄ $slotBLabel • Internal + Mic fallback",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.primary
+                        )
+                    }
+                }
+                Switch(
+                    checked = watcherEnabled,
+                    onCheckedChange = onToggleWatcher,
+                    modifier = Modifier.testTag("watcher_toggle_switch")
+                )
+            }
+
+            Text(
+                text = stringResource(R.string.captions_watcher_subtitle),
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+
+            if (!systemStatus.hasOverlayPermission) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Layers,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Text(
+                            text = stringResource(R.string.captions_overlay_perm_title),
+                            style = MaterialTheme.typography.bodyMedium
+                        )
+                    }
+                    FilledTonalButton(
+                        onClick = onRequestOverlay,
+                        modifier = Modifier
+                            .minimumInteractiveComponentSize()
+                            .testTag("grant_overlay_button")
+                    ) {
+                        Text(stringResource(R.string.action_grant))
+                    }
+                }
+            }
+
+            if (!systemStatus.hasNotificationPermission) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Notifications,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Text(
+                            text = stringResource(R.string.captions_notif_perm_title),
+                            style = MaterialTheme.typography.bodyMedium
+                        )
+                    }
+                    FilledTonalButton(
+                        onClick = onRequestNotifications,
+                        modifier = Modifier
+                            .minimumInteractiveComponentSize()
+                            .testTag("grant_notifications_button")
+                    ) {
+                        Text(stringResource(R.string.action_grant))
+                    }
+                }
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.End
+            ) {
+                OutlinedButton(
+                    onClick = onOpenNow,
+                    enabled = canStart,
+                    modifier = Modifier
+                        .minimumInteractiveComponentSize()
+                        .testTag("open_caption_popup_button")
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.OpenInNew,
+                        contentDescription = null,
+                        modifier = Modifier.size(16.dp)
+                    )
+                    Spacer(modifier = Modifier.size(6.dp))
+                    Text(stringResource(R.string.captions_start_now))
+                }
+            }
         }
     }
 }

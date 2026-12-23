@@ -337,6 +337,16 @@ class DictationCoordinator(
         }
     }
 
+    val isActivelyDictating: Boolean
+        get() = _status.value is DictationStatus.Listening || _status.value is DictationStatus.LoadingModel
+
+    fun releaseForCaptionOverlay() {
+        if (isActivelyDictating) {
+            stopDictation()
+        }
+        currentOwnerId = null
+    }
+
     fun clearError() {
         if (_status.value is DictationStatus.Error) {
             _status.value = DictationStatus.Idle
