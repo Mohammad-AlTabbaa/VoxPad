@@ -16,6 +16,13 @@ import com.example.data.SpeechSegmentEntry
 import com.example.data.TinyAsrCatalog
 import com.example.data.TranscriptHistoryCodec
 import com.example.data.UserPreferences
+import com.example.recorder.AudioRecordingEntry
+import com.example.recorder.AudioRecordingsCodec
+import com.example.recorder.RecordingSource
+import com.example.recorder.TimedTranscriptSegment
+import com.example.recorder.WavStreamWriter
+import kotlinx.coroutines.test.runTest
+import java.io.File
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -338,5 +345,82 @@ class ExampleRobolectricTest {
 
     val appSearch = TranscriptHistoryCodec.filterEntries(restored, query = "youtube", langFilterCode = null)
     assertEquals(1, appSearch.size)
+  }
+
+  @Test
+  fun `audio recordings codec roundtrips, filters, and locates active synced segment`() {
+    val segs = listOf(
+      TimedTranscriptSegment(id = "s1", text = "Welcome everyone", startMs = 0L, endMs = 2_500L),
+      TimedTranscriptSegment(id = "s2", text = "Let us begin", startMs = 3_000L, endMs = 5_500L),
+      TimedTranscriptSegment(id = "s3", text = "Thank you", startMs = 6_000L, endMs = 8_000L)
+    )
+    val entry = AudioRecordingEntry(
+      id = "rec1",
+      title = "Team Standup",
+      fileName = "rec_rec1.wav",
+      source = RecordingSource.INTERNAL,
+      createdAtMillis = 5_000L,
+      durationMs = 8_200L,
+      fileSizeBytes = 262_444L,
+      waveformPeaks = listOf(0.1f, 0.5f, 0.8f),
+      langCode = "en",
+      langLabel = "English",
+      segments = segs
+    )
+    val imported = entry.copy(
+      id = "rec2",
+      title = "Arabic Podcast",
+      source = RecordingSource.IMPORT,
+      langCode = "ar",
+      langLabel = "Arabic",
+      isRtl = true,
+      segments = emptyList()
+    )
+
+    val restored = AudioRecordingsCodec.deserialize(AudioRecordingsCodec.serialize(listOf(entry, imported)))
+    assertEquals(2, restored.size)
+    assertEquals(RecordingSource.INTERNAL, restored[0].source)
+    assertEquals(3, restored[0].segments.size)
+    assertEquals("Welcome everyone Let us begin Thank you", restored[0].fullText)
+    assertEquals(0, AudioRecordingsCodec.findActiveSegmentIndex(segs, 500L))
+    assertEquals(1, AudioRecordingsCodec.findActiveSegmentIndex(segs, 3_000L))
+    assertEquals(2, AudioRecordingsCodec.findActiveSegmentIndex(segs, 7_500L))
+
+    val onlyImport = AudioRecordingsCodec.filterEntries(restored, "", RecordingSource.IMPORT, null)
+    assertEquals(1, onlyImport.size)
+    assertEquals("rec2", onlyImport[0].id)
+
+    val byQuery = AudioRecordingsCodec.filterEntries(restored, "standup", null, null)
+    assertEquals(1, byQuery.size)
+    assertEquals("rec1", byQuery[0].id)
+
+    assertEquals(4, AudioRecordingsCodec.downsamplePeaks(List(20) { 0.4f }, targetCount = 4).size)
+    assertEquals("01:05", AudioRecordingsCodec.formatTimestampMs(65_000L))
+    assertEquals("1:01:05", AudioRecordingsCodec.formatTimestampMs(3_665_000L))
+    assertEquals("256 KB", AudioRecordingsCodec.formatFileSize(262_144L))
+  }
+
+  @Test
+  fun `wav stream writer creates valid 16khz mono file and reads chunks back`() = runTest {
+    val tmpFile = File.createTempFile("voxpad_test_", ".wav")
+    try {
+      val writer = WavStreamWriter(tmpFile)
+      writer.open()
+      val samples = ShortArray(16_000) { i -> ((i % 100) * 100).toShort() }
+      writer.writePcm16(samples, samples.size)
+      val (durationMs, sizeBytes) = writer.finalizeHeader()
+
+      assertEquals(1_000L, durationMs)
+      assertEquals(44L + 32_000L, sizeBytes)
+
+      var totalRead = 0
+      WavStreamWriter.readPcm16Chunks(tmpFile, chunkSamples = 4000) { _, count, _ ->
+        totalRead += count
+        true
+      }
+      assertEquals(16_000, totalRead)
+    } finally {
+      tmpFile.delete()
+    }
   }
 }

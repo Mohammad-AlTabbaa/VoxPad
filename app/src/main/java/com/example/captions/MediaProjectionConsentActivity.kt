@@ -16,6 +16,9 @@ import androidx.core.content.ContextCompat
  */
 class MediaProjectionConsentActivity : Activity() {
 
+    private val target: String
+        get() = intent?.getStringExtra(EXTRA_TARGET) ?: TARGET_CAPTIONS
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
@@ -50,8 +53,13 @@ class MediaProjectionConsentActivity : Activity() {
             return
         }
         if (resultCode == RESULT_OK && data != null) {
+            val svcAction = if (target == TARGET_RECORDER) {
+                CaptionOverlayService.ACTION_START_RECORDER_INTERNAL
+            } else {
+                CaptionOverlayService.ACTION_START_INTERNAL_CAPTURE
+            }
             val svc = Intent(this, CaptionOverlayService::class.java).apply {
-                action = CaptionOverlayService.ACTION_START_INTERNAL_CAPTURE
+                action = svcAction
                 putExtra(CaptionOverlayService.EXTRA_PROJECTION_RESULT_CODE, resultCode)
                 putExtra(CaptionOverlayService.EXTRA_PROJECTION_DATA, data)
             }
@@ -63,18 +71,27 @@ class MediaProjectionConsentActivity : Activity() {
     }
 
     private fun forwardMicFallback() {
+        val svcAction = if (target == TARGET_RECORDER) {
+            CaptionOverlayService.ACTION_START_RECORDER_MIC_FALLBACK
+        } else {
+            CaptionOverlayService.ACTION_START_MIC_FALLBACK
+        }
         val svc = Intent(this, CaptionOverlayService::class.java).apply {
-            action = CaptionOverlayService.ACTION_START_MIC_FALLBACK
+            action = svcAction
         }
         ContextCompat.startForegroundService(this, svc)
     }
 
     companion object {
         private const val REQ_MEDIA_PROJECTION = 4401
+        const val EXTRA_TARGET = "extra_target"
+        const val TARGET_CAPTIONS = "captions"
+        const val TARGET_RECORDER = "recorder"
 
-        fun createIntent(context: Context): Intent {
+        fun createIntent(context: Context, target: String = TARGET_CAPTIONS): Intent {
             return Intent(context, MediaProjectionConsentActivity::class.java).apply {
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+                putExtra(EXTRA_TARGET, target)
             }
         }
     }

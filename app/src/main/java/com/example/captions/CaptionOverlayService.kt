@@ -22,8 +22,11 @@ import android.view.Gravity
 import android.view.WindowManager
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.platform.ComposeView
 import androidx.compose.ui.platform.ViewCompositionStrategy
+import androidx.compose.ui.unit.dp
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
@@ -40,6 +43,7 @@ import com.example.R
 import com.example.VoxPadApp
 import com.example.data.AudioCaptureSource
 import com.example.data.UserPreferences
+import com.example.recorder.RecordingSource
 import com.example.ui.theme.VoxPadTheme
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -79,6 +83,9 @@ class CaptionOverlayService :
     private var debounceHideJob: Job? = null
     private var dismissedUntilMillis = 0L
 
+    private var overlayWidthDp by mutableFloatStateOf(DEFAULT_CARD_WIDTH_DP)
+    private var overlayViewportHeightDp by mutableFloatStateOf(DEFAULT_VIEWPORT_HEIGHT_DP)
+
     override fun onCreate() {
         super.onCreate()
         savedStateRegistryController.performRestore(null)
@@ -89,6 +96,10 @@ class CaptionOverlayService :
         windowManager = getSystemService(Context.WINDOW_SERVICE) as? WindowManager
         audioManager = getSystemService(Context.AUDIO_SERVICE) as? AudioManager
 
+        val screenWidthDp = resources.displayMetrics.widthPixels / resources.displayMetrics.density
+        val maxCardWidth = (screenWidthDp - 16f).coerceAtLeast(MIN_CARD_WIDTH_DP)
+        overlayWidthDp = DEFAULT_CARD_WIDTH_DP.coerceIn(MIN_CARD_WIDTH_DP, maxCardWidth)
+
         ensureNotificationChannel()
         startForegroundForMode(ForegroundMode.WATCHING)
 
@@ -97,6 +108,18 @@ class CaptionOverlayService :
             isPlaybackActive = { isExternalMediaPlaying() },
             onSourceChanged = { source ->
                 val mode = if (source == AudioCaptureSource.INTERNAL) {
+                    ForegroundMode.INTERNAL_CAPTURE
+                } else {
+                    ForegroundMode.MIC_CAPTURE
+                }
+                startForegroundForMode(mode)
+            }
+        )
+
+        app.recordingController.setInternalCallbacks(
+            isPlaybackActive = { isExternalMediaPlaying() },
+            onSourceChanged = { source ->
+                val mode = if (source == RecordingSource.INTERNAL) {
                     ForegroundMode.INTERNAL_CAPTURE
                 } else {
                     ForegroundMode.MIC_CAPTURE
@@ -146,6 +169,24 @@ class CaptionOverlayService :
             ACTION_STOP_CAPTION -> {
                 app.captionController.stopAndSave()
                 startForegroundForMode(ForegroundMode.WATCHING)
+            }
+            ACTION_START_RECORDER_INTERNAL -> {
+                val resultCode = intent.getIntExtra(EXTRA_PROJECTION_RESULT_CODE, 0)
+                @Suppress("DEPRECATION")
+                val data = intent.getParcelableExtra<Intent>(EXTRA_PROJECTION_DATA)
+                if (data != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    startForegroundForMode(ForegroundMode.INTERNAL_CAPTURE)
+                    val mpm = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as? MediaProjectionManager
+                    val projection = runCatching { mpm?.getMediaProjection(resultCode, data) }.getOrNull()
+                    app.recordingController.startInternalRecording(projection)
+                } else {
+                    startForegroundForMode(ForegroundMode.MIC_CAPTURE)
+                    app.recordingController.startInternalRecording(null)
+                }
+            }
+            ACTION_START_RECORDER_MIC_FALLBACK -> {
+                startForegroundForMode(ForegroundMode.MIC_CAPTURE)
+                app.recordingController.startInternalRecording(null)
             }
         }
         return START_STICKY
@@ -201,6 +242,8 @@ class CaptionOverlayService :
                 VoxPadTheme(dynamicColor = prefs.dynamicColor) {
                     CaptionOverlayRoot(
                         state = captionState,
+                        cardWidth = overlayWidthDp.dp,
+                        viewportHeight = overlayViewportHeightDp.dp,
                         onStartFromPrompt = {
                             startActivity(MediaProjectionConsentActivity.createIntent(this@CaptionOverlayService))
                         },
@@ -233,6 +276,9 @@ class CaptionOverlayService :
                         },
                         onDragDelta = { dx, dy ->
                             updateOverlayPosition(dx, dy)
+                        },
+                        onResizeDelta = { dx, dy ->
+                            updateOverlaySize(dx, dy)
                         }
                     )
                 }
@@ -254,6 +300,17 @@ class CaptionOverlayService :
         params.x = (params.x + dx.toInt()).coerceIn(-halfW + 80, halfW - 80)
         params.y = (params.y + dy.toInt()).coerceIn(24, maxY)
         runCatching { wm.updateViewLayout(view, params) }
+    }
+
+    private fun updateOverlaySize(dxPx: Float, dyPx: Float) {
+        val density = resources.displayMetrics.density.coerceAtLeast(1f)
+        val screenWidthDp = resources.displayMetrics.widthPixels / density
+        val screenHeightDp = resources.displayMetrics.heightPixels / density
+        val maxCardWidth = (screenWidthDp - 16f).coerceAtLeast(MIN_CARD_WIDTH_DP)
+        val maxViewportHeight = (screenHeightDp * 0.62f).coerceAtLeast(220f)
+        // Multiply horizontal drag by 2 because the window is horizontally centered
+        overlayWidthDp = (overlayWidthDp + (dxPx * 2f) / density).coerceIn(MIN_CARD_WIDTH_DP, maxCardWidth)
+        overlayViewportHeightDp = (overlayViewportHeightDp + dyPx / density).coerceIn(MIN_VIEWPORT_HEIGHT_DP, maxViewportHeight)
     }
 
     private fun detachOverlayView() {
@@ -448,6 +505,8 @@ class CaptionOverlayService :
         const val ACTION_START_INTERNAL_CAPTURE = "com.example.captions.START_INTERNAL"
         const val ACTION_START_MIC_FALLBACK = "com.example.captions.START_MIC_FALLBACK"
         const val ACTION_STOP_CAPTION = "com.example.captions.STOP_CAPTION"
+        const val ACTION_START_RECORDER_INTERNAL = "com.example.captions.START_RECORDER_INTERNAL"
+        const val ACTION_START_RECORDER_MIC_FALLBACK = "com.example.captions.START_RECORDER_MIC_FALLBACK"
 
         const val EXTRA_PROJECTION_RESULT_CODE = "projection_result_code"
         const val EXTRA_PROJECTION_DATA = "projection_data"
@@ -457,6 +516,10 @@ class CaptionOverlayService :
         private const val PLAYBACK_SHOW_DEBOUNCE_MS = 700L
         private const val PLAYBACK_HIDE_DEBOUNCE_MS = 2_000L
         private const val DISMISS_COOLDOWN_MS = 15_000L
+        private const val MIN_CARD_WIDTH_DP = 324f
+        private const val DEFAULT_CARD_WIDTH_DP = 360f
+        private const val MIN_VIEWPORT_HEIGHT_DP = 84f
+        private const val DEFAULT_VIEWPORT_HEIGHT_DP = 156f
 
         fun canDrawOverlays(context: Context): Boolean = Settings.canDrawOverlays(context)
 

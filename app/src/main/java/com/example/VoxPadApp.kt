@@ -8,6 +8,8 @@ import com.example.captions.CaptionSessionController
 import com.example.data.ModelCatalogRepository
 import com.example.data.SettingsPreferences
 import com.example.data.TranscriptHistoryStore
+import com.example.recorder.AudioRecordingsStore
+import com.example.recorder.RecordingSessionController
 
 class VoxPadApp : Application() {
 
@@ -32,6 +34,12 @@ class VoxPadApp : Application() {
     lateinit var captionController: CaptionSessionController
         private set
 
+    lateinit var recordingsStore: AudioRecordingsStore
+        private set
+
+    lateinit var recordingController: RecordingSessionController
+        private set
+
     override fun onCreate() {
         super.onCreate()
         preferences = SettingsPreferences(this)
@@ -52,6 +60,16 @@ class VoxPadApp : Application() {
             repository = repository,
             preferences = preferences,
             historyStore = historyStore
+        )
+        recordingsStore = AudioRecordingsStore(this)
+        recordingController = RecordingSessionController(
+            context = this,
+            engine = wasmEngine,
+            dictationCoordinator = dictationCoordinator,
+            captionController = captionController,
+            repository = repository,
+            preferences = preferences,
+            recordingsStore = recordingsStore
         )
     }
 }

@@ -9,6 +9,7 @@
     <string name="subtype_ru">Russian (Voice)</string>
 
     <string name="nav_setup">Setup &amp; Test</string>
+    <string name="nav_recorder">Recorder</string>
     <string name="nav_history">History</string>
     <string name="nav_models">Models</string>
     <string name="nav_settings">Preferences</string>
@@ -56,6 +57,15 @@
     <string name="history_empty_title">No transcripts yet</string>
     <string name="history_empty_desc">Enable Live Audio Caption Popup in Setup &amp; Test, then play a video or voice message to capture transcripts here.</string>
     <string name="history_clear_all">Clear All</string>
+
+    <string name="recorder_title">Audio Recorder</string>
+    <string name="recorder_subtitle">Record, import, play, and transcribe offline with synced timestamps.</string>
+    <string name="recorder_search_hint">Search recordings or transcripts…</string>
+    <string name="recorder_import">Import</string>
+    <string name="recorder_empty_title">No recordings yet</string>
+    <string name="recorder_empty_desc">Tap Record to capture microphone or internal audio, or import an audio file to transcribe it offline.</string>
+    <string name="recorder_transcribe">Transcribe</string>
+    <string name="recorder_retranscribe">Re-Transcribe</string>
 
     <string name="models_title">TinyASR Language Packs</string>
     <string name="models_subtitle">All models run 100% offline using int4 Zipformer transducers with built-in punctuation and VAD.</string>

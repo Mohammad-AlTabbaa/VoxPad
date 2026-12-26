@@ -6,6 +6,7 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.ComponentName
 import android.content.Context
+import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
@@ -27,6 +28,10 @@ import com.example.data.ModelInstallState
 import com.example.data.TinyAsrModelPack
 import com.example.data.UserPreferences
 import com.example.ime.VoiceInputMethodService
+import com.example.recorder.AudioRecordingEntry
+import com.example.recorder.PlaybackUiState
+import com.example.recorder.RecorderSessionState
+import com.example.recorder.RecordingSource
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -59,6 +64,8 @@ class VoxPadViewModel(application: Application) : AndroidViewModel(application) 
     private val coordinator = app.dictationCoordinator
     private val historyStore = app.historyStore
     private val captionController = app.captionController
+    private val recordingsStore = app.recordingsStore
+    private val recordingController = app.recordingController
 
     val userPreferences: StateFlow<UserPreferences> = preferences.preferencesFlow
         .stateIn(viewModelScope, SharingStarted.Eagerly, UserPreferences())
@@ -71,6 +78,9 @@ class VoxPadViewModel(application: Application) : AndroidViewModel(application) 
     val engineReady: StateFlow<Boolean> = app.wasmEngine.engineReady
     val historyEntries: StateFlow<List<CaptionTranscriptEntry>> = historyStore.entries
     val captionState: StateFlow<CaptionOverlayState> = captionController.state
+    val recordings: StateFlow<List<AudioRecordingEntry>> = recordingsStore.entries
+    val recorderState: StateFlow<RecorderSessionState> = recordingController.state
+    val playbackState: StateFlow<PlaybackUiState> = recordingController.playbackState
 
     private val _systemStatus = MutableStateFlow(SystemSetupStatus())
     val systemStatus: StateFlow<SystemSetupStatus> = _systemStatus.asStateFlow()
@@ -255,6 +265,107 @@ class VoxPadViewModel(application: Application) : AndroidViewModel(application) 
     fun clearAllHistory() {
         historyStore.clearAll()
         _statusBanner.value = "Transcript history cleared."
+    }
+
+    // --- Recorder Tab Actions ---
+
+    fun selectRecorderSource(source: RecordingSource) {
+        recordingController.selectSource(source)
+    }
+
+    fun startRecorderCapture() {
+        if (!coordinator.hasMicPermission()) {
+            _statusBanner.value = "Grant Microphone access to record audio."
+            return
+        }
+        val selected = recordingController.state.value.selectedSource
+        if (selected == RecordingSource.INTERNAL) {
+            runCatching {
+                app.startActivity(
+                    MediaProjectionConsentActivity.createIntent(
+                        app,
+                        MediaProjectionConsentActivity.TARGET_RECORDER
+                    )
+                )
+            }.onFailure {
+                _statusBanner.value = it.message ?: "Unable to request internal audio capture."
+            }
+        } else {
+            recordingController.startMicrophoneRecording()
+        }
+    }
+
+    fun pauseRecording() = recordingController.pauseRecording()
+    fun resumeRecording() = recordingController.resumeRecording()
+    fun stopAndSaveRecording() = recordingController.stopAndSaveRecording()
+    fun discardRecording() = recordingController.discardRecording()
+    fun clearRecorderNotices() = recordingController.clearNotices()
+
+    fun importRecordingAudio(uri: Uri) {
+        recordingController.importAudioFile(uri)
+    }
+
+    fun reTranscribeRecording(
+        entry: AudioRecordingEntry,
+        pack: TinyAsrModelPack,
+        variant: LanguageVariant
+    ) {
+        recordingController.reTranscribeRecording(entry, pack, variant)
+    }
+
+    fun cancelReTranscribe() = recordingController.cancelReTranscribe()
+
+    fun toggleRecordingPlayback(entry: AudioRecordingEntry) {
+        recordingController.player.togglePlay(entry, recordingsStore.audioFileFor(entry))
+    }
+
+    fun seekRecordingTo(positionMs: Long) = recordingController.player.seekTo(positionMs)
+    fun skipRecordingBy(deltaMs: Long) = recordingController.player.skipBy(deltaMs)
+    fun cyclePlaybackSpeed() = recordingController.player.cycleSpeed()
+    fun setPlaybackSpeed(speed: Float) = recordingController.player.setSpeed(speed)
+    fun stopPlayback() = recordingController.player.stop()
+
+    fun renameRecording(id: String, newTitle: String) = recordingController.renameRecording(id, newTitle)
+    fun updateRecordingManualText(id: String, text: String) = recordingController.updateManualTranscript(id, text)
+    fun deleteRecording(id: String) = recordingController.deleteRecording(id)
+
+    fun copyRecordingTranscript(entry: AudioRecordingEntry) {
+        val text = entry.fullText.trim()
+        if (text.isEmpty()) return
+        val cm = app.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+        cm?.setPrimaryClip(ClipData.newPlainText("VoxPad Recording Transcript", text))
+        _statusBanner.value = "Transcript copied to clipboard."
+    }
+
+    fun buildShareRecordingAudioIntent(entry: AudioRecordingEntry): Intent? {
+        val uri = recordingsStore.getAudioShareUri(entry) ?: return null
+        return Intent(Intent.ACTION_SEND).apply {
+            type = "audio/wav"
+            putExtra(Intent.EXTRA_STREAM, uri)
+            putExtra(Intent.EXTRA_SUBJECT, entry.title)
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+    }
+
+    fun buildShareRecordingTextIntent(entry: AudioRecordingEntry): Intent? {
+        val text = entry.fullText.trim()
+        if (text.isEmpty()) return null
+        return Intent(Intent.ACTION_SEND).apply {
+            type = "text/plain"
+            putExtra(Intent.EXTRA_SUBJECT, entry.title)
+            putExtra(Intent.EXTRA_TEXT, text)
+        }
+    }
+
+    fun buildShareRecordingTxtFileIntent(entry: AudioRecordingEntry): Intent? {
+        if (entry.fullText.isBlank()) return null
+        val uri = recordingsStore.createTranscriptShareUri(entry) ?: return null
+        return Intent(Intent.ACTION_SEND).apply {
+            type = "text/plain"
+            putExtra(Intent.EXTRA_STREAM, uri)
+            putExtra(Intent.EXTRA_SUBJECT, "${entry.title}.txt")
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
     }
 
     fun downloadModel(pack: TinyAsrModelPack) {

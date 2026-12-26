@@ -21,10 +21,12 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Download
+import androidx.compose.material.icons.outlined.GraphicEq
 import androidx.compose.material.icons.outlined.History
 import androidx.compose.material.icons.outlined.Mic
 import androidx.compose.material.icons.outlined.Tune
 import androidx.compose.material.icons.rounded.Download
+import androidx.compose.material.icons.rounded.GraphicEq
 import androidx.compose.material.icons.rounded.History
 import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material.icons.rounded.Tune
@@ -66,12 +68,14 @@ import com.example.data.ModelInstallState
 import com.example.ui.VoxPadViewModel
 import com.example.ui.screens.HistoryScreen
 import com.example.ui.screens.ModelsScreen
+import com.example.ui.screens.RecorderScreen
 import com.example.ui.screens.SetupAndSandboxScreen
 import com.example.ui.screens.SettingsScreen
 import com.example.ui.theme.VoxPadTheme
 
 private enum class VoxPadTab(val labelRes: Int) {
     Setup(R.string.nav_setup),
+    Recorder(R.string.nav_recorder),
     History(R.string.nav_history),
     Models(R.string.nav_models),
     Preferences(R.string.nav_settings)
@@ -138,6 +142,9 @@ private fun VoxPadRootApp(
     val banner by viewModel.statusBanner.collectAsStateWithLifecycle()
     val historyEntries by viewModel.historyEntries.collectAsStateWithLifecycle()
     val captionState by viewModel.captionState.collectAsStateWithLifecycle()
+    val recordings by viewModel.recordings.collectAsStateWithLifecycle()
+    val recorderState by viewModel.recorderState.collectAsStateWithLifecycle()
+    val playbackState by viewModel.playbackState.collectAsStateWithLifecycle()
 
     var currentTab by remember { mutableStateOf(VoxPadTab.Setup) }
     var pendingImportUri by remember { mutableStateOf<Uri?>(null) }
@@ -171,6 +178,14 @@ private fun VoxPadRootApp(
     ) { uri ->
         if (uri != null) {
             pendingImportUri = uri
+        }
+    }
+
+    val importAudioLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) {
+            viewModel.importRecordingAudio(uri)
         }
     }
 
@@ -211,6 +226,7 @@ private fun VoxPadRootApp(
                             val selected = currentTab == tab
                             val icon = when (tab) {
                                 VoxPadTab.Setup -> if (selected) Icons.Rounded.Mic else Icons.Outlined.Mic
+                                VoxPadTab.Recorder -> if (selected) Icons.Rounded.GraphicEq else Icons.Outlined.GraphicEq
                                 VoxPadTab.History -> if (selected) Icons.Rounded.History else Icons.Outlined.History
                                 VoxPadTab.Models -> if (selected) Icons.Rounded.Download else Icons.Outlined.Download
                                 VoxPadTab.Preferences -> if (selected) Icons.Rounded.Tune else Icons.Outlined.Tune
@@ -238,6 +254,7 @@ private fun VoxPadRootApp(
                             val selected = currentTab == tab
                             val icon = when (tab) {
                                 VoxPadTab.Setup -> if (selected) Icons.Rounded.Mic else Icons.Outlined.Mic
+                                VoxPadTab.Recorder -> if (selected) Icons.Rounded.GraphicEq else Icons.Outlined.GraphicEq
                                 VoxPadTab.History -> if (selected) Icons.Rounded.History else Icons.Outlined.History
                                 VoxPadTab.Models -> if (selected) Icons.Rounded.Download else Icons.Outlined.Download
                                 VoxPadTab.Preferences -> if (selected) Icons.Rounded.Tune else Icons.Outlined.Tune
@@ -301,6 +318,54 @@ private fun VoxPadRootApp(
                         onSandboxTextChange = { viewModel.updateSandboxManualText(it) },
                         onClearSandbox = { viewModel.clearSandbox() },
                         onDismissError = { viewModel.clearError() }
+                    )
+
+                    VoxPadTab.Recorder -> RecorderScreen(
+                        recordings = recordings,
+                        recorderState = recorderState,
+                        playbackState = playbackState,
+                        allPacks = allPacks,
+                        installStates = installStates,
+                        activeVariantLabel = activeVariant?.label ?: prefs.activeLangCode.uppercase(),
+                        hasMicPermission = systemStatus.hasMicPermission,
+                        onRequestMicPermission = {
+                            micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                        },
+                        onSelectSource = { viewModel.selectRecorderSource(it) },
+                        onStartRecord = { viewModel.startRecorderCapture() },
+                        onPauseRecord = { viewModel.pauseRecording() },
+                        onResumeRecord = { viewModel.resumeRecording() },
+                        onStopAndSave = { viewModel.stopAndSaveRecording() },
+                        onDiscardRecord = { viewModel.discardRecording() },
+                        onImportAudio = { importAudioLauncher.launch(arrayOf("audio/*")) },
+                        onClearNotices = { viewModel.clearRecorderNotices() },
+                        onTogglePlay = { viewModel.toggleRecordingPlayback(it) },
+                        onSeekTo = { viewModel.seekRecordingTo(it) },
+                        onSkipBy = { viewModel.skipRecordingBy(it) },
+                        onCycleSpeed = { viewModel.cyclePlaybackSpeed() },
+                        onReTranscribe = { entry, pack, variant ->
+                            viewModel.reTranscribeRecording(entry, pack, variant)
+                        },
+                        onCancelReTranscribe = { viewModel.cancelReTranscribe() },
+                        onRename = { id, title -> viewModel.renameRecording(id, title) },
+                        onSaveManualText = { id, text -> viewModel.updateRecordingManualText(id, text) },
+                        onCopyText = { viewModel.copyRecordingTranscript(it) },
+                        onShareAudio = { entry ->
+                            viewModel.buildShareRecordingAudioIntent(entry)?.let { share ->
+                                runCatching { context.startActivity(Intent.createChooser(share, "Share Audio")) }
+                            }
+                        },
+                        onShareText = { entry ->
+                            viewModel.buildShareRecordingTextIntent(entry)?.let { share ->
+                                runCatching { context.startActivity(Intent.createChooser(share, "Share Transcript")) }
+                            }
+                        },
+                        onShareTxtFile = { entry ->
+                            viewModel.buildShareRecordingTxtFileIntent(entry)?.let { share ->
+                                runCatching { context.startActivity(Intent.createChooser(share, "Share .txt Transcript")) }
+                            }
+                        },
+                        onDelete = { viewModel.deleteRecording(it) }
                     )
 
                     VoxPadTab.History -> HistoryScreen(

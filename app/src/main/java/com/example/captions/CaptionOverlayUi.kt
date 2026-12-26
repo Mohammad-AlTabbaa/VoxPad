@@ -1,10 +1,10 @@
 package com.example.captions
 
 import androidx.compose.animation.AnimatedContent
-import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.spring
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -16,10 +16,10 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -32,7 +32,7 @@ import androidx.compose.material.icons.rounded.DeleteSweep
 import androidx.compose.material.icons.rounded.GraphicEq
 import androidx.compose.material.icons.rounded.History
 import androidx.compose.material.icons.rounded.Mic
-import androidx.compose.material.icons.rounded.Minimize
+import androidx.compose.material.icons.rounded.Remove
 import androidx.compose.material.icons.rounded.SwapHoriz
 import androidx.compose.material.icons.rounded.VolumeUp
 import androidx.compose.material3.CircularProgressIndicator
@@ -50,15 +50,20 @@ import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.withStyle
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import com.example.R
@@ -70,6 +75,8 @@ import java.util.Locale
 @Composable
 fun CaptionOverlayRoot(
     state: CaptionOverlayState,
+    cardWidth: Dp = 360.dp,
+    viewportHeight: Dp = 156.dp,
     onStartFromPrompt: () -> Unit,
     onDismissPrompt: () -> Unit,
     onSwitchDialect: () -> Unit,
@@ -78,7 +85,8 @@ fun CaptionOverlayRoot(
     onOpenHistory: () -> Unit,
     onToggleMinimize: () -> Unit,
     onStopAndSave: () -> Unit,
-    onDragDelta: (dx: Float, dy: Float) -> Unit
+    onDragDelta: (dx: Float, dy: Float) -> Unit,
+    onResizeDelta: (dx: Float, dy: Float) -> Unit = { _, _ -> }
 ) {
     AnimatedContent(
         targetState = state.mode,
@@ -95,13 +103,16 @@ fun CaptionOverlayRoot(
             )
             OverlayMode.CapturingExpanded -> ExpandedCaptionCardOverlay(
                 state = state,
+                cardWidth = cardWidth,
+                viewportHeight = viewportHeight,
                 onSwitchDialect = onSwitchDialect,
                 onClearSession = onClearSession,
                 onCopy = onCopy,
                 onOpenHistory = onOpenHistory,
                 onMinimize = onToggleMinimize,
                 onStopAndSave = onStopAndSave,
-                onDragDelta = onDragDelta
+                onDragDelta = onDragDelta,
+                onResizeDelta = onResizeDelta
             )
             OverlayMode.CapturingMinimized -> MinimizedBubbleOverlay(
                 state = state,
@@ -195,13 +206,16 @@ private fun PromptPillOverlay(
 @Composable
 private fun ExpandedCaptionCardOverlay(
     state: CaptionOverlayState,
+    cardWidth: Dp,
+    viewportHeight: Dp,
     onSwitchDialect: () -> Unit,
     onClearSession: () -> Unit,
     onCopy: () -> Unit,
     onOpenHistory: () -> Unit,
     onMinimize: () -> Unit,
     onStopAndSave: () -> Unit,
-    onDragDelta: (Float, Float) -> Unit
+    onDragDelta: (Float, Float) -> Unit,
+    onResizeDelta: (Float, Float) -> Unit
 ) {
     val scrollState = rememberScrollState()
     val visibleGroups = remember(state.speechGroups) {
@@ -219,27 +233,27 @@ private fun ExpandedCaptionCardOverlay(
 
     Surface(
         shape = RoundedCornerShape(22.dp),
-        color = MaterialTheme.colorScheme.surface.copy(alpha = 0.95f),
+        color = MaterialTheme.colorScheme.surface,
         shadowElevation = 12.dp,
         tonalElevation = 6.dp,
         modifier = Modifier
-            .widthIn(min = 290.dp, max = 384.dp)
-            .fillMaxWidth()
+            .padding(horizontal = 8.dp)
+            .width(cardWidth)
             .border(
                 width = 1.dp,
-                color = MaterialTheme.colorScheme.outline.copy(alpha = 0.28f),
+                color = MaterialTheme.colorScheme.outline.copy(alpha = 0.35f),
                 shape = RoundedCornerShape(22.dp)
             )
             .testTag("overlay_expanded_card")
     ) {
         Column(modifier = Modifier.fillMaxWidth()) {
-            // Draggable Header Bar
+            // Draggable Header Bar (Dialect switch on left, 5 actions on right)
             Row(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween,
                 modifier = Modifier
                     .fillMaxWidth()
-                    .background(MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = 0.78f))
+                    .background(MaterialTheme.colorScheme.surfaceContainerHigh)
                     .pointerInput(Unit) {
                         detectDragGestures { change, dragAmount ->
                             change.consume()
@@ -248,89 +262,42 @@ private fun ExpandedCaptionCardOverlay(
                     }
                     .padding(start = 10.dp, end = 2.dp, top = 2.dp, bottom = 2.dp)
             ) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(5.dp),
-                    modifier = Modifier.weight(1f)
+                Surface(
+                    onClick = onSwitchDialect,
+                    enabled = state.canSwitchDialect,
+                    shape = RoundedCornerShape(10.dp),
+                    color = MaterialTheme.colorScheme.primaryContainer,
+                    modifier = Modifier
+                        .minimumInteractiveComponentSize()
+                        .testTag("overlay_dialect_switch")
                 ) {
-                    Surface(
-                        onClick = onSwitchDialect,
-                        enabled = state.canSwitchDialect,
-                        shape = RoundedCornerShape(10.dp),
-                        color = MaterialTheme.colorScheme.primaryContainer,
-                        modifier = Modifier
-                            .minimumInteractiveComponentSize()
-                            .testTag("overlay_dialect_switch")
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
                     ) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(3.dp),
-                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
-                        ) {
-                            if (state.isDetectingLanguage) {
-                                CircularProgressIndicator(
-                                    strokeWidth = 1.8.dp,
-                                    color = MaterialTheme.colorScheme.primary,
-                                    modifier = Modifier.size(12.dp)
-                                )
-                            } else {
-                                Icon(
-                                    imageVector = Icons.Rounded.SwapHoriz,
-                                    contentDescription = "Switch dialect A/B",
-                                    tint = MaterialTheme.colorScheme.onPrimaryContainer,
-                                    modifier = Modifier.size(14.dp)
-                                )
-                            }
-                            Text(
-                                text = state.detectedDialect?.shortCode ?: "A/B",
-                                style = MaterialTheme.typography.labelSmall,
-                                fontWeight = FontWeight.Bold,
-                                color = MaterialTheme.colorScheme.onPrimaryContainer
-                            )
-                        }
-                    }
-
-                    Surface(
-                        shape = RoundedCornerShape(8.dp),
-                        color = if (state.audioSource == AudioCaptureSource.INTERNAL) {
-                            MaterialTheme.colorScheme.secondaryContainer
-                        } else {
-                            MaterialTheme.colorScheme.tertiaryContainer
-                        }
-                    ) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(3.dp),
-                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 3.dp)
-                        ) {
-                            Icon(
-                                imageVector = if (state.audioSource == AudioCaptureSource.INTERNAL) {
-                                    Icons.Rounded.VolumeUp
-                                } else {
-                                    Icons.Rounded.Mic
-                                },
-                                contentDescription = null,
-                                tint = if (state.audioSource == AudioCaptureSource.INTERNAL) {
-                                    MaterialTheme.colorScheme.onSecondaryContainer
-                                } else {
-                                    MaterialTheme.colorScheme.onTertiaryContainer
-                                },
+                        if (state.isDetectingLanguage) {
+                            CircularProgressIndicator(
+                                strokeWidth = 1.8.dp,
+                                color = MaterialTheme.colorScheme.primary,
                                 modifier = Modifier.size(12.dp)
                             )
-                            Text(
-                                text = if (state.audioSource == AudioCaptureSource.INTERNAL) {
-                                    stringResource(R.string.captions_source_internal)
-                                } else {
-                                    stringResource(R.string.captions_source_mic)
-                                },
-                                style = MaterialTheme.typography.labelSmall,
-                                color = if (state.audioSource == AudioCaptureSource.INTERNAL) {
-                                    MaterialTheme.colorScheme.onSecondaryContainer
-                                } else {
-                                    MaterialTheme.colorScheme.onTertiaryContainer
-                                }
+                        } else {
+                            Icon(
+                                imageVector = Icons.Rounded.SwapHoriz,
+                                contentDescription = "Switch dialect A/B",
+                                tint = MaterialTheme.colorScheme.onPrimaryContainer,
+                                modifier = Modifier.size(14.dp)
                             )
                         }
+                        Text(
+                            text = state.detectedDialect?.shortCode ?: "A/B",
+                            style = MaterialTheme.typography.labelSmall,
+                            fontWeight = FontWeight.Bold,
+                            color = MaterialTheme.colorScheme.onPrimaryContainer,
+                            maxLines = 1,
+                            softWrap = false
+                        )
                     }
                 }
 
@@ -387,10 +354,10 @@ private fun ExpandedCaptionCardOverlay(
                             .testTag("overlay_minimize_button")
                     ) {
                         Icon(
-                            imageVector = Icons.Rounded.Minimize,
+                            imageVector = Icons.Rounded.Remove,
                             contentDescription = "Minimize caption popup",
                             tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                            modifier = Modifier.size(18.dp)
+                            modifier = Modifier.size(20.dp)
                         )
                     }
                     IconButton(
@@ -409,11 +376,11 @@ private fun ExpandedCaptionCardOverlay(
                 }
             }
 
-            // Grouped Live Caption Viewport
+            // Grouped Live Caption Viewport (height controlled by user resize drag)
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .heightIn(min = 84.dp, max = 216.dp)
+                    .height(viewportHeight)
                     .padding(horizontal = 12.dp, vertical = 10.dp)
                     .verticalScroll(scrollState),
                 verticalArrangement = Arrangement.spacedBy(8.dp)
@@ -447,19 +414,18 @@ private fun ExpandedCaptionCardOverlay(
                 }
             }
 
-            // Status Footer
+            // Status Footer + Bottom-Right Resize Grip
             Row(
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
                 modifier = Modifier
                     .fillMaxWidth()
-                    .background(MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = 0.45f))
-                    .padding(horizontal = 14.dp, vertical = 6.dp)
+                    .background(MaterialTheme.colorScheme.surfaceContainerHigh)
+                    .padding(start = 12.dp, end = 0.dp, top = 0.dp, bottom = 0.dp)
             ) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    modifier = Modifier.weight(1f)
+                Box(
+                    modifier = Modifier.size(14.dp),
+                    contentAlignment = Alignment.Center
                 ) {
                     Box(
                         modifier = Modifier
@@ -467,14 +433,63 @@ private fun ExpandedCaptionCardOverlay(
                             .clip(CircleShape)
                             .background(MaterialTheme.colorScheme.error)
                     )
-                    AnimatedVisibility(visible = state.copiedFlash) {
+                }
+
+                Surface(
+                    shape = RoundedCornerShape(6.dp),
+                    color = if (state.audioSource == AudioCaptureSource.INTERNAL) {
+                        MaterialTheme.colorScheme.secondaryContainer
+                    } else {
+                        MaterialTheme.colorScheme.tertiaryContainer
+                    }
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(3.dp),
+                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                    ) {
+                        Icon(
+                            imageVector = if (state.audioSource == AudioCaptureSource.INTERNAL) {
+                                Icons.Rounded.VolumeUp
+                            } else {
+                                Icons.Rounded.Mic
+                            },
+                            contentDescription = null,
+                            tint = if (state.audioSource == AudioCaptureSource.INTERNAL) {
+                                MaterialTheme.colorScheme.onSecondaryContainer
+                            } else {
+                                MaterialTheme.colorScheme.onTertiaryContainer
+                            },
+                            modifier = Modifier.size(11.dp)
+                        )
+                        Text(
+                            text = if (state.audioSource == AudioCaptureSource.INTERNAL) {
+                                stringResource(R.string.captions_source_internal)
+                            } else {
+                                stringResource(R.string.captions_source_mic)
+                            },
+                            style = MaterialTheme.typography.labelSmall,
+                            color = if (state.audioSource == AudioCaptureSource.INTERNAL) {
+                                MaterialTheme.colorScheme.onSecondaryContainer
+                            } else {
+                                MaterialTheme.colorScheme.onTertiaryContainer
+                            },
+                            maxLines = 1,
+                            softWrap = false
+                        )
+                    }
+                }
+
+                Box(modifier = Modifier.weight(1f)) {
+                    if (state.copiedFlash) {
                         Text(
                             text = stringResource(R.string.captions_copied),
                             style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.primary
+                            color = MaterialTheme.colorScheme.primary,
+                            maxLines = 1,
+                            softWrap = false
                         )
-                    }
-                    if (!state.copiedFlash) {
+                    } else {
                         val footerStatus = state.statusMessage
                             ?: if (state.isDetectingLanguage) {
                                 stringResource(R.string.captions_detecting)
@@ -494,9 +509,55 @@ private fun ExpandedCaptionCardOverlay(
                 Text(
                     text = "${formatDuration(state.elapsedSeconds)} • ${visibleGroups.size}g • ${state.wordCount}w",
                     style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    softWrap = false
                 )
+
+                ResizeCornerGrip(onResizeDelta = onResizeDelta)
             }
+        }
+    }
+}
+
+@Composable
+private fun ResizeCornerGrip(onResizeDelta: (Float, Float) -> Unit) {
+    val gripColor = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f)
+    Box(
+        contentAlignment = Alignment.BottomEnd,
+        modifier = Modifier
+            .size(48.dp)
+            .semantics { contentDescription = "Drag to resize caption popup" }
+            .pointerInput(Unit) {
+                detectDragGestures { change, dragAmount ->
+                    change.consume()
+                    onResizeDelta(dragAmount.x, dragAmount.y)
+                }
+            }
+            .testTag("overlay_resize_handle")
+    ) {
+        Canvas(
+            modifier = Modifier
+                .padding(end = 9.dp, bottom = 9.dp)
+                .size(14.dp)
+        ) {
+            val stroke = 2.dp.toPx()
+            // Outer diagonal line
+            drawLine(
+                color = gripColor,
+                start = Offset(size.width * 0.2f, size.height),
+                end = Offset(size.width, size.height * 0.2f),
+                strokeWidth = stroke,
+                cap = StrokeCap.Round
+            )
+            // Inner diagonal line
+            drawLine(
+                color = gripColor,
+                start = Offset(size.width * 0.6f, size.height),
+                end = Offset(size.width, size.height * 0.6f),
+                strokeWidth = stroke,
+                cap = StrokeCap.Round
+            )
         }
     }
 }
@@ -524,7 +585,7 @@ private fun SpeechGroupBubble(group: SpeechGroup) {
         ) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Text(
@@ -532,12 +593,15 @@ private fun SpeechGroupBubble(group: SpeechGroup) {
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.primary,
                     maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f)
                 )
                 Text(
                     text = timeLabel,
                     style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    softWrap = false
                 )
             }
 
