@@ -11,6 +11,8 @@ import com.example.asr.TranscriptDeduplicator
 import com.example.data.AudioCaptureSource
 import com.example.data.CaptionTranscriptEntry
 import com.example.data.ModelCatalogRepository
+import com.example.data.ModelInstallState
+import com.example.data.PerAppLanguageCodec
 import com.example.data.SettingsPreferences
 import com.example.data.SpeechSegmentEntry
 import com.example.data.TranscriptHistoryStore
@@ -71,6 +73,11 @@ class CaptionSessionController(
     private var autoSaveHistory = true
     private var customCorrectionsText = ""
     private var decodingBeamWidth = 2
+    private var groupGapThresholdMs = SpeechGroupBuilder.TIME_GAP_THRESHOLD_MS
+    private var isPaused = false
+    private var autoPausedBySilence = false
+    private var silentPlaybackTicks = 0
+    private var throttleObserveJob: Job? = null
 
     private var segmentCommittedText = StringBuilder()
     private var groupHasCommittedText = false
@@ -130,6 +137,20 @@ class CaptionSessionController(
         }
     }
 
+    fun togglePaused() {
+        if (!sessionActive) return
+        val nextPaused = !isPaused
+        isPaused = nextPaused
+        autoPausedBySilence = false
+        silentPlaybackTicks = 0
+        if (nextPaused) {
+            finalizeActiveComposingGroup()
+            _state.update { it.copy(isPaused = true, amplitude = 0f, statusMessage = "Paused") }
+        } else {
+            _state.update { it.copy(isPaused = false, statusMessage = null) }
+        }
+    }
+
     fun clearCurrentSessionText() {
         if (!sessionActive) return
         saveCurrentSnapshotToHistory(_state.value)
@@ -171,16 +192,30 @@ class CaptionSessionController(
             autoSaveHistory = prefs.autoSaveHistory
             customCorrectionsText = prefs.customCorrectionsText
             decodingBeamWidth = prefs.decodingBeamWidth
+            groupGapThresholdMs = (prefs.captionGroupGapSeconds * 1000f).toLong().coerceIn(2_000L, 10_000L)
             audioCapture.preprocessingEnabled = prefs.audioPreprocessingEnabled
             engine.defaultBeamWidth = prefs.decodingBeamWidth
+            isPaused = false
+            autoPausedBySilence = false
+            silentPlaybackTicks = 0
 
-            val (resolvedA, resolvedB) = DialectAutoDetector.resolveLanguagePair(
+            val (pairA, pairB) = DialectAutoDetector.resolveLanguagePair(
                 allPacks = repository.allPacks.value,
                 installStates = repository.installStates.value,
                 prefs = prefs
             )
             val detectedApp = ForegroundAppDetector.detectCurrentApp(context)
             currentApp = detectedApp
+
+            // Per-app language memory: if user previously picked a dialect for this app, use it immediately
+            val savedAppPref = resolveSavedAppDialect(detectedApp.packageName, prefs.perAppLanguageMapJson)
+            val resolvedA = savedAppPref ?: pairA
+            val resolvedB = when {
+                savedAppPref == null -> pairB
+                pairA != null && pairA != savedAppPref -> pairA
+                pairB != null && pairB != savedAppPref -> pairB
+                else -> null
+            }
 
             if (resolvedA == null) {
                 projection?.let { runCatching { it.stop() } }
@@ -205,7 +240,8 @@ class CaptionSessionController(
             sessionActive = true
 
             val samePack = DialectAutoDetector.isSamePack(resolvedA, resolvedB)
-            val shouldProbeCrossPack = !samePack && resolvedB != null
+            // Skip the ~2.6s A/B probe when we already remembered a dialect for this app
+            val shouldProbeCrossPack = savedAppPref == null && !samePack && resolvedB != null
             val initialSource = if (projection != null && prefs.preferInternalAudio) {
                 AudioCaptureSource.INTERNAL
             } else {
@@ -216,18 +252,19 @@ class CaptionSessionController(
                 CaptionOverlayState(
                     mode = OverlayMode.CapturingExpanded,
                     audioSource = initialSource,
-                    isDetectingLanguage = shouldProbeCrossPack || (samePack && resolvedB != null),
+                    isDetectingLanguage = shouldProbeCrossPack || (savedAppPref == null && samePack && resolvedB != null),
                     isLoadingModel = true,
                     activeApp = detectedApp,
                     detectedDialect = resolvedA,
                     alternateDialect = resolvedB,
                     speechGroups = emptyList(),
                     statusMessage = "Loading model…",
-                    isWatcherRunning = it.isWatcherRunning
+                    isWatcherRunning = it.isWatcherRunning,
+                    isPaused = false
                 )
             }
 
-            val loaded = engine.ensureModelLoaded(resolvedA.pack.fileName)
+            val loaded = engine.ensureModelLoaded(resolvedA.pack.fileName, evictOthers = !shouldProbeCrossPack)
             if (!sessionActive) {
                 projection?.let { runCatching { it.stop() } }
                 return@launch
@@ -244,6 +281,7 @@ class CaptionSessionController(
             }
 
             subscribeToEngineEvents()
+            observeAutoThrottle()
 
             if (shouldProbeCrossPack) {
                 synchronized(probeAudioBuffer) {
@@ -344,7 +382,7 @@ class CaptionSessionController(
             }
 
             engine.stopSession()
-            val loadResult = engine.ensureModelLoaded(newActive.pack.fileName)
+            val loadResult = engine.ensureModelLoaded(newActive.pack.fileName, evictOthers = true)
             if (!sessionActive) return@launch
             if (loadResult.isFailure) {
                 _state.update {
@@ -354,6 +392,10 @@ class CaptionSessionController(
                     )
                 }
                 return@launch
+            }
+            // Remember user's chosen dialect for the active foreground app
+            if (currentApp.packageName.isNotBlank()) {
+                preferences.savePerAppLanguage(currentApp.packageName, newActive.pack.id, newActive.variant.code)
             }
             engine.startSession(
                 fileName = newActive.pack.fileName,
@@ -365,7 +407,9 @@ class CaptionSessionController(
             _state.update {
                 it.copy(
                     isLoadingModel = false,
-                    statusMessage = null
+                    statusMessage = if (currentApp.packageName.isNotBlank()) {
+                        "Saved ${newActive.shortCode} for ${currentApp.displayName}"
+                    } else null
                 )
             }
         }
@@ -402,6 +446,11 @@ class CaptionSessionController(
         noticeJob = null
         engineEventJob?.cancel()
         engineEventJob = null
+        throttleObserveJob?.cancel()
+        throttleObserveJob = null
+        isPaused = false
+        autoPausedBySilence = false
+        silentPlaybackTicks = 0
 
         audioCapture.stop()
         engine.stopSession()
@@ -500,6 +549,10 @@ class CaptionSessionController(
     }
 
     private fun handlePcmChunk(samples: ShortArray, count: Int, amplitude: Float) {
+        if (isPaused) {
+            _state.update { it.copy(amplitude = 0f) }
+            return
+        }
         _state.update { it.copy(amplitude = amplitude) }
 
         if (isProbingCrossPack) {
@@ -545,7 +598,7 @@ class CaptionSessionController(
         val textA = decodeProbeWithDialect(a, audioChunks)
         if (!sessionActive) return
 
-        val bLoaded = engine.ensureModelLoaded(b.pack.fileName)
+        val bLoaded = engine.ensureModelLoaded(b.pack.fileName, evictOthers = false)
         val textB = if (bLoaded.isSuccess) {
             decodeProbeWithDialect(b, audioChunks)
         } else {
@@ -568,7 +621,8 @@ class CaptionSessionController(
             )
         }
 
-        engine.ensureModelLoaded(winner.pack.fileName)
+        engine.ensureModelLoaded(winner.pack.fileName, evictOthers = true)
+        engine.evictOtherModels(winner.pack.fileName)
         engine.startSession(
             fileName = winner.pack.fileName,
             langsCsv = winner.variant.code,
@@ -625,7 +679,8 @@ class CaptionSessionController(
                 current = last,
                 nowMillis = nowMillis,
                 appPackage = currentApp.packageName,
-                langCode = langCode
+                langCode = langCode,
+                gapThresholdMs = groupGapThresholdMs
             )
         ) {
             segmentCommittedText = StringBuilder()
@@ -749,6 +804,9 @@ class CaptionSessionController(
                             ),
                             customCorrectionsText
                         )
+                        if (isReplacing && curLast.composingText == combined) {
+                            return@collect
+                        }
                         updateLatestGroup(
                             newGroup = target.copy(
                                 composingText = combined,
@@ -845,12 +903,53 @@ class CaptionSessionController(
         }
     }
 
+    private fun observeAutoThrottle() {
+        throttleObserveJob?.cancel()
+        throttleObserveJob = scope.launch {
+            engine.isAutoThrottled.collect { throttled ->
+                _state.update { it.copy(isAutoThrottled = throttled) }
+            }
+        }
+    }
+
+    private fun resolveSavedAppDialect(packageName: String, mapJson: String): ResolvedDialect? {
+        if (packageName.isBlank()) return null
+        val saved = PerAppLanguageCodec.deserialize(mapJson)[packageName] ?: return null
+        val (modelId, langCode) = saved
+        val pack = repository.allPacks.value.firstOrNull {
+            it.id == modelId && repository.installStates.value[it.id] is ModelInstallState.Downloaded
+        } ?: return null
+        val variant = pack.variants.firstOrNull { it.code.equals(langCode, ignoreCase = true) } ?: return null
+        return ResolvedDialect(pack, variant)
+    }
+
     private fun startSessionMonitorTimer() {
         timerJob?.cancel()
         timerJob = scope.launch {
             while (sessionActive) {
                 delay(1_000L)
                 if (!sessionActive) break
+
+                // Auto-pause/resume internal audio capture when media stops/resumes playback
+                if (_state.value.audioSource == AudioCaptureSource.INTERNAL) {
+                    val playing = externalPlaybackCheck()
+                    if (!playing && !isPaused) {
+                        silentPlaybackTicks++
+                        if (silentPlaybackTicks >= AUTO_PAUSE_SILENCE_SECONDS) {
+                            isPaused = true
+                            autoPausedBySilence = true
+                            finalizeActiveComposingGroup()
+                            _state.update { it.copy(isPaused = true, amplitude = 0f, statusMessage = "Auto-paused • Media stopped") }
+                        }
+                    } else if (playing) {
+                        silentPlaybackTicks = 0
+                        if (autoPausedBySilence && isPaused) {
+                            isPaused = false
+                            autoPausedBySilence = false
+                            _state.update { it.copy(isPaused = false, statusMessage = null) }
+                        }
+                    }
+                }
 
                 val detected = ForegroundAppDetector.detectCurrentApp(context)
                 if (SpeechGroupBuilder.shouldClearForAppSwitch(currentApp.packageName, detected.packageName)) {
@@ -873,7 +972,9 @@ class CaptionSessionController(
                         currentApp = detected
                         _state.update { it.copy(activeApp = detected) }
                     }
-                    _state.update { it.copy(elapsedSeconds = it.elapsedSeconds + 1) }
+                    if (!isPaused) {
+                        _state.update { it.copy(elapsedSeconds = it.elapsedSeconds + 1) }
+                    }
                 }
             }
         }
@@ -883,6 +984,7 @@ class CaptionSessionController(
         private const val CROSS_PACK_PROBE_SAMPLES = 16_000 * 2 + 9_600 // ~2.6s @ 16kHz
         private const val PROBE_PREROLL_SAMPLES = 8_000 // ~0.5s pre-roll so first syllable isn't clipped
         private const val PROBE_SPEECH_RMS_THRESHOLD = 0.04f
+        private const val AUTO_PAUSE_SILENCE_SECONDS = 3
         private const val MAX_VISIBLE_GROUPS = 24
     }
 }

@@ -32,12 +32,14 @@ import com.example.recorder.AudioRecordingEntry
 import com.example.recorder.PlaybackUiState
 import com.example.recorder.RecorderSessionState
 import com.example.recorder.RecordingSource
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 data class SystemSetupStatus(
     val hasMicPermission: Boolean = false,
@@ -368,6 +370,19 @@ class VoxPadViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
+    fun buildShareRecordingSubtitleIntent(entry: AudioRecordingEntry, isVtt: Boolean): Intent? {
+        if (entry.segments.isEmpty() && entry.fullText.isBlank()) return null
+        val uri = recordingsStore.createSubtitleShareUri(entry, isVtt = isVtt) ?: return null
+        val ext = if (isVtt) "vtt" else "srt"
+        val mime = if (isVtt) "text/vtt" else "application/x-subrip"
+        return Intent(Intent.ACTION_SEND).apply {
+            type = mime
+            putExtra(Intent.EXTRA_STREAM, uri)
+            putExtra(Intent.EXTRA_SUBJECT, "${entry.title}.$ext")
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+    }
+
     fun downloadModel(pack: TinyAsrModelPack) {
         repository.downloadModel(pack)
     }
@@ -432,6 +447,49 @@ class VoxPadViewModel(application: Application) : AndroidViewModel(application) 
 
     fun setCustomCorrectionsText(text: String) {
         viewModelScope.launch { preferences.setCustomCorrectionsText(text) }
+    }
+
+    fun setCaptionGroupGapSeconds(seconds: Float) {
+        viewModelScope.launch { preferences.setCaptionGroupGapSeconds(seconds) }
+    }
+
+    fun exportCustomCorrectionsToUri(uri: Uri) {
+        viewModelScope.launch {
+            val content = userPreferences.value.customCorrectionsText
+            val result = withContext(Dispatchers.IO) {
+                runCatching {
+                    app.contentResolver.openOutputStream(uri)?.use { out ->
+                        out.write(content.toByteArray(Charsets.UTF_8))
+                    } ?: error("Could not open destination file.")
+                }
+            }
+            _statusBanner.value = result.fold(
+                onSuccess = { "Corrections dictionary exported." },
+                onFailure = { it.message ?: "Failed to export corrections dictionary." }
+            )
+        }
+    }
+
+    fun importCustomCorrectionsFromUri(uri: Uri) {
+        viewModelScope.launch {
+            val result = withContext(Dispatchers.IO) {
+                runCatching {
+                    app.contentResolver.openInputStream(uri)?.bufferedReader(Charsets.UTF_8)?.use { reader ->
+                        reader.readText()
+                    } ?: error("Could not read selected file.")
+                }
+            }
+            result.fold(
+                onSuccess = { importedText ->
+                    preferences.setCustomCorrectionsText(importedText)
+                    val lineCount = importedText.lines().count { it.isNotBlank() && !it.trimStart().startsWith("#") }
+                    _statusBanner.value = "Imported corrections dictionary ($lineCount rules)."
+                },
+                onFailure = { err ->
+                    _statusBanner.value = err.message ?: "Failed to import corrections dictionary."
+                }
+            )
+        }
     }
 
     fun clearError() {

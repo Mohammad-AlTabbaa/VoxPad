@@ -91,7 +91,9 @@ data class CaptionOverlayState(
     val statusMessage: String? = null,
     val errorMessage: String? = null,
     val copiedFlash: Boolean = false,
-    val isWatcherRunning: Boolean = false
+    val isWatcherRunning: Boolean = false,
+    val isPaused: Boolean = false,
+    val isAutoThrottled: Boolean = false
 ) {
     val fullText: String
         get() = SpeechGroupBuilder.flattenGroupsText(speechGroups)

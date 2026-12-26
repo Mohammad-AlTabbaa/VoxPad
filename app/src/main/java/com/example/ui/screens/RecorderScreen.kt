@@ -120,6 +120,8 @@ fun RecorderScreen(
     onShareAudio: (AudioRecordingEntry) -> Unit,
     onShareText: (AudioRecordingEntry) -> Unit,
     onShareTxtFile: (AudioRecordingEntry) -> Unit,
+    onShareSrt: (AudioRecordingEntry) -> Unit = {},
+    onShareVtt: (AudioRecordingEntry) -> Unit = {},
     onDelete: (String) -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -369,6 +371,8 @@ fun RecorderScreen(
                             onShareAudio = { onShareAudio(selectedEntry) },
                             onShareText = { onShareText(selectedEntry) },
                             onShareTxtFile = { onShareTxtFile(selectedEntry) },
+                            onShareSrt = { onShareSrt(selectedEntry) },
+                            onShareVtt = { onShareVtt(selectedEntry) },
                             onDelete = {
                                 onDelete(selectedEntry.id)
                                 selectedRecordingId = null
@@ -421,6 +425,8 @@ fun RecorderScreen(
                     onShareAudio = { onShareAudio(selectedEntry) },
                     onShareText = { onShareText(selectedEntry) },
                     onShareTxtFile = { onShareTxtFile(selectedEntry) },
+                    onShareSrt = { onShareSrt(selectedEntry) },
+                    onShareVtt = { onShareVtt(selectedEntry) },
                     onDelete = {
                         onDelete(selectedEntry.id)
                         selectedRecordingId = null

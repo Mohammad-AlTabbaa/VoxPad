@@ -267,6 +267,9 @@ class CaptionOverlayService :
                             }
                             startActivity(openIntent)
                         },
+                        onTogglePause = {
+                            app.captionController.togglePaused()
+                        },
                         onToggleMinimize = {
                             app.captionController.toggleMinimized()
                         },

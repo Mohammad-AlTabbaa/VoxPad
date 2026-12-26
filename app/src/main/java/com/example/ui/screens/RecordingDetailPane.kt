@@ -37,6 +37,7 @@ import androidx.compose.material.icons.rounded.Replay10
 import androidx.compose.material.icons.rounded.Save
 import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material.icons.rounded.Speed
+import androidx.compose.material.icons.rounded.Subtitles
 import androidx.compose.material.icons.rounded.VolumeUp
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.AssistChip
@@ -103,6 +104,8 @@ fun RecordingDetailPane(
     onShareAudio: () -> Unit,
     onShareText: () -> Unit,
     onShareTxtFile: () -> Unit,
+    onShareSrt: () -> Unit = {},
+    onShareVtt: () -> Unit = {},
     onDelete: () -> Unit,
     onClose: (() -> Unit)? = null,
     modifier: Modifier = Modifier
@@ -123,6 +126,7 @@ fun RecordingDetailPane(
     var showRenameDialog by remember { mutableStateOf(false) }
     var showDeleteDialog by remember { mutableStateOf(false) }
     var showTranscribeDialog by remember { mutableStateOf(false) }
+    var showOverwriteWarningDialog by remember { mutableStateOf(false) }
     var showShareDialog by remember { mutableStateOf(false) }
     var isEditingText by remember { mutableStateOf(false) }
     var draftText by remember(entry.id, entry.fullText) { mutableStateOf(entry.fullText) }
@@ -348,7 +352,13 @@ fun RecordingDetailPane(
             verticalArrangement = Arrangement.spacedBy(6.dp)
         ) {
             FilledTonalButton(
-                onClick = { showTranscribeDialog = true },
+                onClick = {
+                    if (!entry.manualTextOverride.isNullOrBlank()) {
+                        showOverwriteWarningDialog = true
+                    } else {
+                        showTranscribeDialog = true
+                    }
+                },
                 enabled = downloadedPacks.isNotEmpty() && recorderPhase is RecorderPhase.Idle,
                 modifier = Modifier
                     .minimumInteractiveComponentSize()
@@ -567,6 +577,28 @@ fun RecordingDetailPane(
         )
     }
 
+    if (showOverwriteWarningDialog) {
+        AlertDialog(
+            onDismissRequest = { showOverwriteWarningDialog = false },
+            title = { Text("Replace Edited Transcript?") },
+            text = { Text("You have manually edited this transcript. Re-transcribing will overwrite your edits with a fresh offline pass.") },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        showOverwriteWarningDialog = false
+                        showTranscribeDialog = true
+                    },
+                    modifier = Modifier.testTag("recording_confirm_overwrite_button")
+                ) {
+                    Text("Continue")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showOverwriteWarningDialog = false }) { Text("Cancel") }
+            }
+        )
+    }
+
     if (showTranscribeDialog) {
         AlertDialog(
             onDismissRequest = { showTranscribeDialog = false },
@@ -645,6 +677,26 @@ fun RecordingDetailPane(
                         onClick = {
                             showShareDialog = false
                             onShareTxtFile()
+                        }
+                    )
+                    ShareOptionRow(
+                        icon = Icons.Rounded.Subtitles,
+                        label = "Share Subtitles (.srt)",
+                        subtitle = "Standard video subtitle format",
+                        enabled = entry.segments.isNotEmpty() || entry.fullText.isNotBlank(),
+                        onClick = {
+                            showShareDialog = false
+                            onShareSrt()
+                        }
+                    )
+                    ShareOptionRow(
+                        icon = Icons.Rounded.Subtitles,
+                        label = "Share WebVTT (.vtt)",
+                        subtitle = "Web and HTML5 player captions",
+                        enabled = entry.segments.isNotEmpty() || entry.fullText.isNotBlank(),
+                        onClick = {
+                            showShareDialog = false
+                            onShareVtt()
                         }
                     )
                 }

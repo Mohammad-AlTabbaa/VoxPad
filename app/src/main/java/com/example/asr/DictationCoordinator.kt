@@ -28,7 +28,11 @@ sealed interface DictationStatus {
 sealed interface TranscriptAction {
     data class SetComposing(val text: String) : TranscriptAction
     data class CommitText(val text: String) : TranscriptAction
-    data class ReplaceCommittedSegment(val previousLength: Int, val newText: String) : TranscriptAction
+    data class ReplaceCommittedSegment(
+        val previousLength: Int,
+        val newText: String,
+        val previousText: String = ""
+    ) : TranscriptAction
     data class ClearComposing(val dummy: Boolean = true) : TranscriptAction
 }
 
@@ -92,35 +96,63 @@ internal object TranscriptDeduplicator {
         return incoming
     }
 
+    fun needsLeadingSpaceAfter(textBeforeCursor: CharSequence?): Boolean {
+        if (textBeforeCursor.isNullOrEmpty()) return false
+        val last = textBeforeCursor.last()
+        return !last.isWhitespace() && last !in "([{\"'«„“‘/"
+    }
+
+    fun canSafelyReplace(actualBeforeCursor: String?, expectedPreviousText: String): Boolean {
+        if (expectedPreviousText.isEmpty()) return true
+        return actualBeforeCursor == expectedPreviousText
+    }
+
+    @Volatile
+    private var cachedRulesSource: String = ""
+
+    @Volatile
+    private var cachedCompiledRules: List<Pair<Regex, String>> = emptyList()
+
     /**
      * Applies user-defined dictionary replacements formatted one per line as
      * `wrong = right` or `wrong -> right`, preserving surrounding punctuation
      * and supporting Unicode scripts (Arabic, Cyrillic, Latin, etc.).
+     * Compiled regex rules are cached per `rulesText` to keep long live sessions fast.
      */
     fun applyCustomCorrections(text: String, rulesText: String): String {
         if (text.isEmpty() || rulesText.isBlank()) return text
-        val rules = rulesText
-            .lineSequence()
-            .map { it.trim() }
-            .filter { it.isNotEmpty() && !it.startsWith("#") }
-            .mapNotNull { line ->
-                val sepIdx = when {
-                    line.contains('=') -> line.indexOf('=') to 1
-                    line.contains("->") -> line.indexOf("->") to 2
-                    else -> null
-                } ?: return@mapNotNull null
-                val wrong = line.substring(0, sepIdx.first).trim()
-                val right = line.substring(sepIdx.first + sepIdx.second).trim()
-                if (wrong.isEmpty()) null else wrong to right
-            }
-            .sortedByDescending { it.first.length }
-            .toList()
+        val rules = if (rulesText == cachedRulesSource) {
+            cachedCompiledRules
+        } else {
+            val compiled = rulesText
+                .lineSequence()
+                .map { it.trim() }
+                .filter { it.isNotEmpty() && !it.startsWith("#") }
+                .mapNotNull { line ->
+                    val sepIdx = when {
+                        line.contains('=') -> line.indexOf('=') to 1
+                        line.contains("->") -> line.indexOf("->") to 2
+                        else -> null
+                    } ?: return@mapNotNull null
+                    val wrong = line.substring(0, sepIdx.first).trim()
+                    val right = line.substring(sepIdx.first + sepIdx.second).trim()
+                    if (wrong.isEmpty()) null else wrong to right
+                }
+                .sortedByDescending { it.first.length }
+                .map { (wrong, right) ->
+                    val pattern = "(?<![\\p{L}\\p{N}_])${Regex.escape(wrong)}(?![\\p{L}\\p{N}_])"
+                    Regex(pattern, RegexOption.IGNORE_CASE) to right
+                }
+                .toList()
+            cachedCompiledRules = compiled
+            cachedRulesSource = rulesText
+            compiled
+        }
 
         if (rules.isEmpty()) return text
         var result = text
-        for ((wrong, right) in rules) {
-            val pattern = "(?<![\\p{L}\\p{N}_])${Regex.escape(wrong)}(?![\\p{L}\\p{N}_])"
-            result = Regex(pattern, RegexOption.IGNORE_CASE).replace(result) { right }
+        for ((regex, right) in rules) {
+            result = regex.replace(result) { right }
         }
         return result
     }
@@ -159,6 +191,11 @@ class DictationCoordinator(
     // Tracks committed text in the active WASM segment so Replace never duplicates sentences
     private var segmentCommittedText = StringBuilder()
     private var hasAnyCommittedText = false
+    private var needsLeadingSpaceProvider: (() -> Boolean)? = null
+
+    fun setLeadingSpaceProvider(provider: (() -> Boolean)?) {
+        needsLeadingSpaceProvider = provider
+    }
 
     init {
         scope.launch {
@@ -280,7 +317,8 @@ class DictationCoordinator(
                             _actions.tryEmit(
                                 TranscriptAction.ReplaceCommittedSegment(
                                     previousLength = prevLen,
-                                    newText = fullSegmentText
+                                    newText = fullSegmentText,
+                                    previousText = previousText
                                 )
                             )
                         } else {
@@ -344,7 +382,7 @@ class DictationCoordinator(
 
         currentOwnerId = ownerId
         segmentCommittedText = StringBuilder()
-        hasAnyCommittedText = false
+        hasAnyCommittedText = needsLeadingSpaceProvider?.invoke() ?: false
         _status.value = DictationStatus.LoadingModel(variant.label)
 
         scope.launch {

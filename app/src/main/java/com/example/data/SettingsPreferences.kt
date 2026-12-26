@@ -11,8 +11,46 @@ import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
+import org.json.JSONObject
 
 private val Context.dataStore: DataStore<Preferences> by preferencesDataStore(name = "voxpad_settings")
+
+object PerAppLanguageCodec {
+    fun deserialize(json: String): Map<String, Pair<String, String>> {
+        if (json.isBlank()) return emptyMap()
+        return runCatching {
+            val obj = JSONObject(json)
+            buildMap {
+                val keys = obj.keys()
+                while (keys.hasNext()) {
+                    val pkg = keys.next()
+                    val raw = obj.optString(pkg, "")
+                    val idx = raw.indexOf('|')
+                    if (pkg.isNotBlank() && idx > 0 && idx < raw.lastIndex) {
+                        put(pkg, raw.substring(0, idx) to raw.substring(idx + 1))
+                    }
+                }
+            }
+        }.getOrDefault(emptyMap())
+    }
+
+    fun serialize(map: Map<String, Pair<String, String>>): String {
+        val obj = JSONObject()
+        map.forEach { (pkg, pair) ->
+            if (pkg.isNotBlank() && pair.first.isNotBlank() && pair.second.isNotBlank()) {
+                obj.put(pkg, "${pair.first}|${pair.second}")
+            }
+        }
+        return obj.toString()
+    }
+
+    fun putEntry(json: String, packageName: String, modelId: String, langCode: String): String {
+        if (packageName.isBlank()) return json
+        val updated = deserialize(json).toMutableMap()
+        updated[packageName] = modelId to langCode
+        return serialize(updated)
+    }
+}
 
 data class UserPreferences(
     val activeModelId: String = "en-ru-uk",
@@ -34,6 +72,8 @@ data class UserPreferences(
     val decodingBeamWidth: Int = 2,
     val audioPreprocessingEnabled: Boolean = true,
     val customCorrectionsText: String = "",
+    val captionGroupGapSeconds: Float = 4.0f,
+    val perAppLanguageMapJson: String = "{}",
     val customModelsJson: String = "[]"
 )
 
@@ -59,6 +99,8 @@ class SettingsPreferences(private val context: Context) {
         val DECODING_BEAM_WIDTH = intPreferencesKey("decoding_beam_width")
         val AUDIO_PREPROCESSING = booleanPreferencesKey("audio_preprocessing_enabled")
         val CUSTOM_CORRECTIONS = stringPreferencesKey("custom_corrections_text")
+        val CAPTION_GROUP_GAP_SEC = floatPreferencesKey("caption_group_gap_seconds")
+        val PER_APP_LANGUAGE_MAP = stringPreferencesKey("per_app_language_map_json")
         val CUSTOM_MODELS_JSON = stringPreferencesKey("custom_models_json")
     }
 
@@ -83,6 +125,8 @@ class SettingsPreferences(private val context: Context) {
             decodingBeamWidth = (prefs[Keys.DECODING_BEAM_WIDTH] ?: 2).let { if (it in setOf(1, 2, 4)) it else 2 },
             audioPreprocessingEnabled = prefs[Keys.AUDIO_PREPROCESSING] ?: true,
             customCorrectionsText = prefs[Keys.CUSTOM_CORRECTIONS] ?: "",
+            captionGroupGapSeconds = (prefs[Keys.CAPTION_GROUP_GAP_SEC] ?: 4.0f).coerceIn(2.0f, 10.0f),
+            perAppLanguageMapJson = prefs[Keys.PER_APP_LANGUAGE_MAP] ?: "{}",
             customModelsJson = prefs[Keys.CUSTOM_MODELS_JSON] ?: "[]"
         )
     }
@@ -165,6 +209,18 @@ class SettingsPreferences(private val context: Context) {
 
     suspend fun setCustomCorrectionsText(text: String) {
         context.dataStore.edit { it[Keys.CUSTOM_CORRECTIONS] = text }
+    }
+
+    suspend fun setCaptionGroupGapSeconds(seconds: Float) {
+        context.dataStore.edit { it[Keys.CAPTION_GROUP_GAP_SEC] = seconds.coerceIn(2.0f, 10.0f) }
+    }
+
+    suspend fun savePerAppLanguage(packageName: String, modelId: String, langCode: String) {
+        if (packageName.isBlank()) return
+        context.dataStore.edit { prefs ->
+            val current = prefs[Keys.PER_APP_LANGUAGE_MAP] ?: "{}"
+            prefs[Keys.PER_APP_LANGUAGE_MAP] = PerAppLanguageCodec.putEntry(current, packageName, modelId, langCode)
+        }
     }
 
     suspend fun setCustomModelsJson(json: String) {

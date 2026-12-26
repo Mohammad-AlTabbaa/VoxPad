@@ -25,6 +25,7 @@ import androidx.savedstate.setViewTreeSavedStateRegistryOwner
 import com.example.MainActivity
 import com.example.VoxPadApp
 import com.example.asr.TranscriptAction
+import com.example.asr.TranscriptDeduplicator
 import com.example.data.ModelInstallState
 import com.example.data.UserPreferences
 import com.example.ui.theme.VoxPadTheme
@@ -60,6 +61,11 @@ class VoiceInputMethodService :
         savedStateRegistryController.performRestore(null)
         lifecycleRegistry.handleLifecycleEvent(Lifecycle.Event.ON_CREATE)
 
+        app.dictationCoordinator.setLeadingSpaceProvider {
+            val before = currentInputConnection?.getTextBeforeCursor(4, 0)
+            TranscriptDeduplicator.needsLeadingSpaceAfter(before)
+        }
+
         serviceScope.launch {
             app.dictationCoordinator.actions.collect { action ->
                 if (!isImeOwnerActive) return@collect
@@ -74,11 +80,32 @@ class VoiceInputMethodService :
                     is TranscriptAction.ReplaceCommittedSegment -> {
                         ic.beginBatchEdit()
                         ic.setComposingText("", 1)
-                        if (action.previousLength > 0) {
-                            ic.deleteSurroundingText(action.previousLength, 0)
+                        val actualBefore = if (action.previousLength > 0) {
+                            ic.getTextBeforeCursor(action.previousLength, 0)?.toString()
+                        } else {
+                            ""
                         }
-                        if (action.newText.isNotEmpty()) {
+                        if (action.previousLength > 0 &&
+                            TranscriptDeduplicator.canSafelyReplace(actualBefore, action.previousText)
+                        ) {
+                            ic.deleteSurroundingText(action.previousLength, 0)
+                            if (action.newText.isNotEmpty()) {
+                                ic.commitText(action.newText, 1)
+                            }
+                        } else if (action.previousLength == 0 && action.newText.isNotEmpty()) {
                             ic.commitText(action.newText, 1)
+                        } else {
+                            // Cursor moved or user edited text mid-speech: avoid deleting wrong characters
+                            val safeTail = if (action.previousText.isNotEmpty() &&
+                                action.newText.startsWith(action.previousText)
+                            ) {
+                                action.newText.removePrefix(action.previousText)
+                            } else {
+                                ""
+                            }
+                            if (safeTail.isNotEmpty()) {
+                                ic.commitText(safeTail, 1)
+                            }
                         }
                         ic.endBatchEdit()
                     }
@@ -300,6 +327,7 @@ class VoiceInputMethodService :
 
     override fun onDestroy() {
         isImeOwnerActive = false
+        app.dictationCoordinator.setLeadingSpaceProvider(null)
         app.dictationCoordinator.stopDictation(OWNER_IME)
         lifecycleRegistry.handleLifecycleEvent(Lifecycle.Event.ON_DESTROY)
         serviceScope.cancel()

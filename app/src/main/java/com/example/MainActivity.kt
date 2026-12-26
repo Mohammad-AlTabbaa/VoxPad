@@ -189,6 +189,22 @@ private fun VoxPadRootApp(
         }
     }
 
+    val exportCorrectionsLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CreateDocument("text/plain")
+    ) { uri ->
+        if (uri != null) {
+            viewModel.exportCustomCorrectionsToUri(uri)
+        }
+    }
+
+    val importCorrectionsLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) {
+            viewModel.importCustomCorrectionsFromUri(uri)
+        }
+    }
+
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_RESUME) {
@@ -365,6 +381,16 @@ private fun VoxPadRootApp(
                                 runCatching { context.startActivity(Intent.createChooser(share, "Share .txt Transcript")) }
                             }
                         },
+                        onShareSrt = { entry ->
+                            viewModel.buildShareRecordingSubtitleIntent(entry, isVtt = false)?.let { share ->
+                                runCatching { context.startActivity(Intent.createChooser(share, "Share Subtitles (.srt)")) }
+                            }
+                        },
+                        onShareVtt = { entry ->
+                            viewModel.buildShareRecordingSubtitleIntent(entry, isVtt = true)?.let { share ->
+                                runCatching { context.startActivity(Intent.createChooser(share, "Share WebVTT (.vtt)")) }
+                            }
+                        },
                         onDelete = { viewModel.deleteRecording(it) }
                     )
 
@@ -417,6 +443,13 @@ private fun VoxPadRootApp(
                         onDecodingBeamWidthChange = { viewModel.setDecodingBeamWidth(it) },
                         onAudioPreprocessingChange = { viewModel.setAudioPreprocessingEnabled(it) },
                         onCustomCorrectionsChange = { viewModel.setCustomCorrectionsText(it) },
+                        onCaptionGroupGapSecondsChange = { viewModel.setCaptionGroupGapSeconds(it) },
+                        onExportCorrections = {
+                            exportCorrectionsLauncher.launch("voxpad_corrections.txt")
+                        },
+                        onImportCorrections = {
+                            importCorrectionsLauncher.launch(arrayOf("text/plain", "text/*"))
+                        },
                         onOpenModels = { currentTab = VoxPadTab.Models }
                     )
                 }

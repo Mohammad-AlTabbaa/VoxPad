@@ -42,7 +42,9 @@ sealed interface TinyAsrEngineEvent {
     data class Replace(val words: List<TinyAsrWord>) : TinyAsrEngineEvent
     data class Partial(val openWords: List<TinyAsrWord>, val tailWords: List<TinyAsrWord>) : TinyAsrEngineEvent
     data class LanguageDetected(val lang: String) : TinyAsrEngineEvent
-    data object SegmentRollover : TinyAsrEngineEvent
+    data class SegmentRollover(val totalSamples: Long = 0L) : TinyAsrEngineEvent
+    data class FilePiece(val json: String, val progress: Float) : TinyAsrEngineEvent
+    data class FileDone(val detectedLang: String, val cancelled: Boolean) : TinyAsrEngineEvent
     data object SessionStarted : TinyAsrEngineEvent
     data object SessionStopped : TinyAsrEngineEvent
     data class Error(val message: String) : TinyAsrEngineEvent
@@ -61,7 +63,7 @@ class TinyAsrWasmEngine(
     private val _loadedModels = MutableStateFlow<Set<String>>(emptySet())
     val loadedModels: StateFlow<Set<String>> = _loadedModels.asStateFlow()
 
-    private val _events = MutableSharedFlow<TinyAsrEngineEvent>(extraBufferCapacity = 64)
+    private val _events = MutableSharedFlow<TinyAsrEngineEvent>(extraBufferCapacity = 256)
     val events: SharedFlow<TinyAsrEngineEvent> = _events.asSharedFlow()
 
     @Volatile
@@ -79,6 +81,17 @@ class TinyAsrWasmEngine(
 
     @Volatile
     private var preserveAllAudioMode: Boolean = false
+
+    @Volatile
+    var pendingAudioMs: Int = 0
+        private set
+
+    @Volatile
+    var supportsFileApi: Boolean = false
+        private set
+
+    private val _isAutoThrottled = MutableStateFlow(false)
+    val isAutoThrottled: StateFlow<Boolean> = _isAutoThrottled.asStateFlow()
 
     fun warmUp() {
         mainHandler.post { initWebView() }
@@ -176,20 +189,33 @@ class TinyAsrWasmEngine(
         }.getOrNull()
     }
 
-    suspend fun ensureModelLoaded(fileName: String): Result<Unit> = loadMutex.withLock {
+    suspend fun ensureModelLoaded(fileName: String, evictOthers: Boolean = true): Result<Unit> = loadMutex.withLock {
         runCatching {
             warmUp()
             withTimeout(25_000L) { readyDeferred.await() }
-            if (_loadedModels.value.contains(fileName)) return@runCatching
+            if (_loadedModels.value.contains(fileName)) {
+                if (evictOthers) {
+                    withContext(Dispatchers.Main) {
+                        webView?.evaluateJavascript("window.tinyAsrEvictOthers(${quoteJs(fileName)});", null)
+                    }
+                }
+                return@runCatching
+            }
             val deferred = CompletableDeferred<Unit>()
             pendingModelLoads[fileName] = deferred
             withContext(Dispatchers.Main) {
                 val safeName = quoteJs(fileName)
-                webView?.evaluateJavascript("window.tinyAsrLoadModel($safeName);", null)
+                webView?.evaluateJavascript("window.tinyAsrLoadModel($safeName, $evictOthers);", null)
             }
             withTimeout(60_000L) { deferred.await() }
         }.also {
             pendingModelLoads.remove(fileName)
+        }
+    }
+
+    fun evictOtherModels(keepFileName: String) {
+        mainHandler.post {
+            webView?.evaluateJavascript("window.tinyAsrEvictOthers(${quoteJs(keepFileName)});", null)
         }
     }
 
@@ -201,6 +227,7 @@ class TinyAsrWasmEngine(
         preserveAllAudio: Boolean = false
     ) {
         preserveAllAudioMode = preserveAllAudio
+        pendingAudioMs = 0
         val safeBeam = beamWidth.coerceIn(1, 4)
         synchronized(pcmLock) {
             pcmQueue.clear()
@@ -220,7 +247,7 @@ class TinyAsrWasmEngine(
         var shouldPost = false
         synchronized(pcmLock) {
             if (!preserveAllAudioMode) {
-                while (pcmQueue.size >= 24) {
+                while (pcmQueue.size >= 48) {
                     pcmQueue.removeFirst()
                 }
             }
@@ -249,10 +276,9 @@ class TinyAsrWasmEngine(
         if (totalSamples == 0) return
 
         val bb = ByteBuffer.allocate(totalSamples * 2).order(ByteOrder.LITTLE_ENDIAN)
+        val sb = bb.asShortBuffer()
         for (chunk in batches) {
-            for (s in chunk) {
-                bb.putShort(s)
-            }
+            sb.put(chunk)
         }
         val b64 = Base64.encodeToString(bb.array(), Base64.NO_WRAP)
         webView?.evaluateJavascript("window.tinyAsrPushPcmBase64('$b64');", null)
@@ -262,6 +288,38 @@ class TinyAsrWasmEngine(
         mainHandler.post {
             flushPcmToJs()
             webView?.evaluateJavascript("window.tinyAsrStopSession();", null)
+        }
+    }
+
+    fun beginFileTranscribe(fileName: String, langsCsv: String, beamWidth: Int = 4) {
+        val safeBeam = beamWidth.coerceIn(1, 4)
+        mainHandler.post {
+            webView?.evaluateJavascript(
+                "window.tinyAsrBeginFileTranscribe(${quoteJs(fileName)}, ${quoteJs(langsCsv)}, $safeBeam);",
+                null
+            )
+        }
+    }
+
+    fun appendFilePcm16(samples: ShortArray, count: Int) {
+        if (count <= 0) return
+        val bb = ByteBuffer.allocate(count * 2).order(ByteOrder.LITTLE_ENDIAN)
+        bb.asShortBuffer().put(samples, 0, count)
+        val b64 = Base64.encodeToString(bb.array(), Base64.NO_WRAP)
+        mainHandler.post {
+            webView?.evaluateJavascript("window.tinyAsrAppendFilePcmBase64('$b64');", null)
+        }
+    }
+
+    fun runFileTranscribe() {
+        mainHandler.post {
+            webView?.evaluateJavascript("window.tinyAsrRunFileTranscribe();", null)
+        }
+    }
+
+    fun cancelFileTranscribe() {
+        mainHandler.post {
+            webView?.evaluateJavascript("window.tinyAsrCancelFileTranscribe();", null)
         }
     }
 
@@ -275,7 +333,8 @@ class TinyAsrWasmEngine(
 
     private inner class JsBridge {
         @JavascriptInterface
-        fun onEngineReady() {
+        fun onEngineReady(hasFileApi: Boolean) {
+            supportsFileApi = hasFileApi
             _engineReady.value = true
             readyDeferred.complete(Unit)
         }
@@ -287,18 +346,45 @@ class TinyAsrWasmEngine(
         }
 
         @JavascriptInterface
+        fun onModelUnloaded(fileName: String) {
+            _loadedModels.value = _loadedModels.value - fileName
+        }
+
+        @JavascriptInterface
         fun onSessionStarted(fileName: String) {
             _events.tryEmit(TinyAsrEngineEvent.SessionStarted)
         }
 
         @JavascriptInterface
-        fun onSegmentRollover() {
-            _events.tryEmit(TinyAsrEngineEvent.SegmentRollover)
+        fun onSegmentRollover(totalSamples: Long) {
+            _events.tryEmit(TinyAsrEngineEvent.SegmentRollover(totalSamples))
+        }
+
+        @JavascriptInterface
+        fun onBacklogMs(ms: Int) {
+            pendingAudioMs = ms.coerceAtLeast(0)
+        }
+
+        @JavascriptInterface
+        fun onAdaptiveBeamChanged(effectiveBeam: Int, requestedBeam: Int) {
+            _isAutoThrottled.value = requestedBeam > 1 && effectiveBeam < requestedBeam
         }
 
         @JavascriptInterface
         fun onSessionStopped() {
+            pendingAudioMs = 0
+            _isAutoThrottled.value = false
             _events.tryEmit(TinyAsrEngineEvent.SessionStopped)
+        }
+
+        @JavascriptInterface
+        fun onFilePiece(json: String, progress: Float) {
+            _events.tryEmit(TinyAsrEngineEvent.FilePiece(json, progress.coerceIn(0f, 1f)))
+        }
+
+        @JavascriptInterface
+        fun onFileDone(detectedLang: String, cancelled: Boolean) {
+            _events.tryEmit(TinyAsrEngineEvent.FileDone(detectedLang, cancelled))
         }
 
         @JavascriptInterface

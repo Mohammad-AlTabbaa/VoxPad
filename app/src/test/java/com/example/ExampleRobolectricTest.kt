@@ -13,6 +13,7 @@ import com.example.captions.SpeechGroupBuilder
 import com.example.data.AudioCaptureSource
 import com.example.data.CaptionTranscriptEntry
 import com.example.data.ModelInstallState
+import com.example.data.PerAppLanguageCodec
 import com.example.data.SpeechSegmentEntry
 import com.example.data.TinyAsrCatalog
 import com.example.data.TranscriptHistoryCodec
@@ -108,6 +109,8 @@ class ExampleRobolectricTest {
     assertEquals(2, prefs.decodingBeamWidth)
     assertTrue(prefs.audioPreprocessingEnabled)
     assertEquals("", prefs.customCorrectionsText)
+    assertEquals(4.0f, prefs.captionGroupGapSeconds, 0.001f)
+    assertEquals("{}", prefs.perAppLanguageMapJson)
   }
 
   @Test
@@ -494,5 +497,111 @@ class ExampleRobolectricTest {
       rulesText = "cat = dog"
     )
     assertEquals("dog category scatter", safeBoundary)
+
+    // Updating rulesText must invalidate the compiled regex cache
+    val updated = TranscriptDeduplicator.applyCustomCorrections(
+      text = "cat category scatter",
+      rulesText = "cat = bird"
+    )
+    assertEquals("bird category scatter", updated)
+  }
+
+  @Test
+  fun `segment rollover event preserves exact processed sample offset`() {
+    val rollover = com.example.asr.TinyAsrEngineEvent.SegmentRollover(totalSamples = 160_000L)
+    assertEquals(160_000L, rollover.totalSamples)
+    assertEquals(0L, com.example.asr.TinyAsrEngineEvent.SegmentRollover().totalSamples)
+  }
+
+  @Test
+  fun `deduplicator handles smart leading space and safe cursor replace checks`() {
+    assertFalse(TranscriptDeduplicator.needsLeadingSpaceAfter(null))
+    assertFalse(TranscriptDeduplicator.needsLeadingSpaceAfter(""))
+    assertFalse(TranscriptDeduplicator.needsLeadingSpaceAfter("Hello "))
+    assertFalse(TranscriptDeduplicator.needsLeadingSpaceAfter("("))
+    assertTrue(TranscriptDeduplicator.needsLeadingSpaceAfter("Hello"))
+    assertTrue(TranscriptDeduplicator.needsLeadingSpaceAfter("مرحبا"))
+
+    assertTrue(TranscriptDeduplicator.canSafelyReplace("hello world", "hello world"))
+    assertFalse(TranscriptDeduplicator.canSafelyReplace("other text", "hello world"))
+    assertFalse(TranscriptDeduplicator.canSafelyReplace(null, "hello world"))
+    assertTrue(TranscriptDeduplicator.canSafelyReplace("anything", ""))
+  }
+
+  @Test
+  fun `per app language codec serializes deserializes and updates entries`() {
+    val updatedJson = PerAppLanguageCodec.putEntry(
+      json = "{}",
+      packageName = "com.google.android.youtube",
+      modelId = "en-ru-uk",
+      langCode = "ru"
+    )
+    val updatedJson2 = PerAppLanguageCodec.putEntry(
+      json = updatedJson,
+      packageName = "org.telegram.messenger",
+      modelId = "ar",
+      langCode = "ar"
+    )
+    val map = PerAppLanguageCodec.deserialize(updatedJson2)
+    assertEquals(2, map.size)
+    assertEquals("en-ru-uk" to "ru", map["com.google.android.youtube"])
+    assertEquals("ar" to "ar", map["org.telegram.messenger"])
+    assertEquals(map, PerAppLanguageCodec.deserialize(PerAppLanguageCodec.serialize(map)))
+  }
+
+  @Test
+  fun `audio recordings codec formats srt and vtt subtitles with accurate timestamps`() {
+    assertEquals("00:01:02,345", AudioRecordingsCodec.formatSrtTimestamp(62_345L))
+    assertEquals("00:01:02.345", AudioRecordingsCodec.formatVttTimestamp(62_345L))
+
+    val entry = AudioRecordingEntry(
+      id = "sub1",
+      title = "Demo",
+      fileName = "rec_sub1.wav",
+      durationMs = 8_000L,
+      segments = listOf(
+        TimedTranscriptSegment(id = "a", text = "First line", startMs = 0L, endMs = 2_500L),
+        TimedTranscriptSegment(id = "b", text = "Second line", startMs = 3_000L, endMs = 6_250L)
+      )
+    )
+
+    val srt = AudioRecordingsCodec.formatSrt(entry)
+    assertTrue(srt.contains("1\n00:00:00,000 --> 00:00:02,500\nFirst line"))
+    assertTrue(srt.contains("2\n00:00:03,000 --> 00:00:06,250\nSecond line"))
+
+    val vtt = AudioRecordingsCodec.formatVtt(entry)
+    assertTrue(vtt.startsWith("WEBVTT"))
+    assertTrue(vtt.contains("00:00:00.000 --> 00:00:02.500\nFirst line"))
+    assertTrue(vtt.contains("00:00:03.000 --> 00:00:06.250\nSecond line"))
+  }
+
+  @Test
+  fun `speech group builder honors custom gap threshold`() {
+    val active = SpeechGroup(
+      appPackage = "com.google.android.youtube",
+      appLabel = "YouTube",
+      langCode = "en",
+      startedAtMillis = 1_000L,
+      lastUpdatedMillis = 1_000L,
+      committedText = "Hello"
+    )
+    assertFalse(
+      SpeechGroupBuilder.shouldStartNewGroup(
+        current = active,
+        nowMillis = 6_000L,
+        appPackage = "com.google.android.youtube",
+        langCode = "en",
+        gapThresholdMs = 8_000L
+      )
+    )
+    assertTrue(
+      SpeechGroupBuilder.shouldStartNewGroup(
+        current = active,
+        nowMillis = 9_000L,
+        appPackage = "com.google.android.youtube",
+        langCode = "en",
+        gapThresholdMs = 8_000L
+      )
+    )
   }
 }

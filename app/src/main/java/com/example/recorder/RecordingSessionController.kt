@@ -14,6 +14,7 @@ import com.example.data.ModelCatalogRepository
 import com.example.data.ModelInstallState
 import com.example.data.SettingsPreferences
 import com.example.data.TinyAsrModelPack
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -26,6 +27,8 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
+import org.json.JSONArray
 import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -103,6 +106,7 @@ class RecordingSessionController(
     private var decodingBeamWidth = 2
     private var segmentBaseOffsetMs = 0L
     private var segmentCommittedBuilder = StringBuilder()
+    private var liveStoppedDeferred: CompletableDeferred<Unit>? = null
     private val collectedPeaks = ArrayList<Float>(128)
     private var peakSamplesCounter = 0
     private var peakBucketMax = 0f
@@ -356,6 +360,8 @@ class RecordingSessionController(
         if (phase !is RecorderPhase.Recording && phase !is RecorderPhase.Paused) return
         audioCapture.stop()
         timerJob?.cancel()
+        val stoppedDeferred = CompletableDeferred<Unit>()
+        liveStoppedDeferred = stoppedDeferred
         engine.stopSession()
 
         val writer = wavWriter
@@ -363,14 +369,16 @@ class RecordingSessionController(
         val id = currentRecordingId
         val file = currentWavFile
         if (writer == null || id == null || file == null) {
+            liveStoppedDeferred = null
             stopEngineEventCollector()
             _state.update { it.copy(phase = RecorderPhase.Idle, amplitude = 0f) }
             return
         }
 
         scope.launch {
-            // Brief flush window so final committed words arrive from WASM
-            delay(350L)
+            // Wait until the bridge drains remaining audio and flushes final committed words
+            withTimeoutOrNull(4_500L) { stoppedDeferred.await() }
+            liveStoppedDeferred = null
             stopEngineEventCollector()
 
             val (durationMs, sizeBytes) = withContext(Dispatchers.IO) {
@@ -545,7 +553,7 @@ class RecordingSessionController(
                 }
                 return@launch
             }
-            val loadResult = engine.ensureModelLoaded(fileName)
+            val loadResult = engine.ensureModelLoaded(fileName, evictOthers = true)
             if (loadResult.isFailure) {
                 _state.update {
                     it.copy(
@@ -561,96 +569,218 @@ class RecordingSessionController(
             val collectedSegments = mutableListOf<TimedTranscriptSegment>()
             var activeBaseOffsetMs = 0L
             var localSamplesSent = 0L
+            var segmentHasCommit = false
             val localCommitted = StringBuilder()
+            val langsCsv = pack.variants.joinToString(",") { it.code }
+            var usedNativeFileApi = false
 
-            val collectorJob = launch {
-                engine.events.collect { event ->
-                    when (event) {
-                        is TinyAsrEngineEvent.Commit -> {
-                            val needsSpace = localCommitted.isNotEmpty() && !localCommitted.endsWith(" ")
-                            val formatted = TranscriptDeduplicator.applyCustomCorrections(
-                                TranscriptDeduplicator.formatWords(
-                                    words = event.words,
-                                    needsLeadingSpace = needsSpace,
+            if (engine.supportsFileApi) {
+                usedNativeFileApi = true
+                val fileDoneDeferred = CompletableDeferred<TinyAsrEngineEvent.FileDone>()
+                val fileCollector = launch {
+                    engine.events.collect { event ->
+                        when (event) {
+                            is TinyAsrEngineEvent.FilePiece -> {
+                                val seg = parseFilePieceToSegment(
+                                    json = event.json,
+                                    customCorrectionsText = customCorrectionsText,
                                     autoPunctuation = autoPunctuation,
                                     autoCapitalize = autoCapitalize
-                                ),
-                                customCorrectionsText
-                            )
-                            val deduped = TranscriptDeduplicator.filterDuplicateCommit(
-                                localCommitted.toString(),
-                                formatted
-                            ).trim()
-                            if (deduped.isNotEmpty()) {
-                                val fallbackMs = (localSamplesSent * 1000L) / WavStreamWriter.SAMPLE_RATE
-                                val (startMs, endMs) = AudioRecordingsCodec.estimateWordTimeRangeMs(
-                                    words = event.words,
-                                    segmentBaseOffsetMs = activeBaseOffsetMs,
-                                    fallbackStartMs = (fallbackMs - 2_000L).coerceAtLeast(0L),
-                                    fallbackEndMs = fallbackMs.coerceAtLeast(500L)
                                 )
-                                collectedSegments.add(
-                                    TimedTranscriptSegment(
-                                        text = deduped,
-                                        startMs = startMs,
-                                        endMs = endMs
-                                    )
-                                )
-                                localCommitted.append(" ").append(deduped)
+                                if (seg != null) {
+                                    collectedSegments.add(seg)
+                                }
+                                val scaledProgress = (0.15f + event.progress * 0.85f).coerceIn(0f, 1f)
+                                _state.update { cur ->
+                                    if (cur.phase is RecorderPhase.ReTranscribing) {
+                                        cur.copy(phase = cur.phase.copy(progress = scaledProgress))
+                                    } else cur
+                                }
                             }
+                            is TinyAsrEngineEvent.FileDone -> {
+                                fileDoneDeferred.complete(event)
+                            }
+                            is TinyAsrEngineEvent.Error -> {
+                                _state.update { it.copy(errorMessage = event.message) }
+                                fileDoneDeferred.complete(TinyAsrEngineEvent.FileDone("", cancelled = true))
+                            }
+                            else -> Unit
                         }
-                        TinyAsrEngineEvent.SegmentRollover -> {
-                            activeBaseOffsetMs = (localSamplesSent * 1000L) / WavStreamWriter.SAMPLE_RATE
-                        }
-                        is TinyAsrEngineEvent.Error -> {
-                            _state.update { it.copy(errorMessage = event.message) }
-                        }
-                        else -> Unit
                     }
                 }
-            }
 
-            val langsCsv = pack.variants.joinToString(",") { it.code }
-            // Offline re-transcription always uses highest accuracy (beam 4) with zero dropped chunks
-            engine.startSession(
-                fileName = fileName,
-                langsCsv = langsCsv,
-                startLang = variant.code,
-                beamWidth = 4,
-                preserveAllAudio = true
-            )
-            delay(180L)
-
-            withContext(Dispatchers.IO) {
-                WavStreamWriter.readPcm16Chunks(
-                    wavFile = wavFile,
-                    chunkSamples = 3200
-                ) { samples, count, progress ->
-                    if (reTranscribeJob?.isActive != true) return@readPcm16Chunks false
-                    engine.pushPcm16(samples, count)
-                    localSamplesSent += count.toLong()
-                    _state.update { cur ->
-                        if (cur.phase is RecorderPhase.ReTranscribing) {
-                            cur.copy(
-                                phase = cur.phase.copy(progress = (progress * 0.95f).coerceIn(0f, 0.95f))
-                            )
-                        } else cur
+                engine.beginFileTranscribe(fileName = fileName, langsCsv = langsCsv, beamWidth = 4)
+                var uploadedAll = true
+                withContext(Dispatchers.IO) {
+                    WavStreamWriter.readPcm16Chunks(
+                        wavFile = wavFile,
+                        chunkSamples = 32_000
+                    ) { samples, count, progress ->
+                        if (reTranscribeJob?.isActive != true) {
+                            uploadedAll = false
+                            return@readPcm16Chunks false
+                        }
+                        engine.appendFilePcm16(samples, count)
+                        _state.update { cur ->
+                            if (cur.phase is RecorderPhase.ReTranscribing) {
+                                cur.copy(
+                                    phase = cur.phase.copy(progress = (progress * 0.14f).coerceIn(0f, 0.14f))
+                                )
+                            } else cur
+                        }
+                        delay(4L)
+                        true
                     }
-                    // Pace slightly faster than real-time without overflowing the 16-chunk JS bridge queue
-                    delay(95L)
-                    true
                 }
+                if (uploadedAll && reTranscribeJob?.isActive == true) {
+                    engine.runFileTranscribe()
+                    val timeoutMs = (entry.durationMs.coerceAtLeast(15_000L) * 4L).coerceIn(30_000L, 180_000L)
+                    withTimeoutOrNull(timeoutMs) { fileDoneDeferred.await() }
+                } else {
+                    engine.cancelFileTranscribe()
+                }
+                fileCollector.cancel()
             }
 
-            // Flush tail words from TinyASR
-            engine.stopSession()
-            _state.update { cur ->
-                if (cur.phase is RecorderPhase.ReTranscribing) {
-                    cur.copy(phase = cur.phase.copy(progress = 0.98f))
-                } else cur
+            if (!usedNativeFileApi) {
+                val stoppedDeferred = CompletableDeferred<Unit>()
+                val collectorJob = launch {
+                    engine.events.collect { event ->
+                        when (event) {
+                            is TinyAsrEngineEvent.Commit -> {
+                                val needsSpace = localCommitted.isNotEmpty() && !localCommitted.endsWith(" ")
+                                val formatted = TranscriptDeduplicator.applyCustomCorrections(
+                                    TranscriptDeduplicator.formatWords(
+                                        words = event.words,
+                                        needsLeadingSpace = needsSpace,
+                                        autoPunctuation = autoPunctuation,
+                                        autoCapitalize = autoCapitalize
+                                    ),
+                                    customCorrectionsText
+                                )
+                                val deduped = TranscriptDeduplicator.filterDuplicateCommit(
+                                    localCommitted.toString(),
+                                    formatted
+                                ).trim()
+                                if (deduped.isNotEmpty()) {
+                                    val fallbackMs = (localSamplesSent * 1000L) / WavStreamWriter.SAMPLE_RATE
+                                    val (startMs, endMs) = AudioRecordingsCodec.estimateWordTimeRangeMs(
+                                        words = event.words,
+                                        segmentBaseOffsetMs = activeBaseOffsetMs,
+                                        fallbackStartMs = (fallbackMs - 2_000L).coerceAtLeast(0L),
+                                        fallbackEndMs = fallbackMs.coerceAtLeast(500L)
+                                    )
+                                    collectedSegments.add(
+                                        TimedTranscriptSegment(
+                                            text = deduped,
+                                            startMs = startMs,
+                                            endMs = endMs
+                                        )
+                                    )
+                                    localCommitted.append(" ").append(deduped)
+                                    segmentHasCommit = true
+                                }
+                            }
+                            is TinyAsrEngineEvent.Replace -> {
+                                if (!segmentHasCommit) {
+                                    val formatted = TranscriptDeduplicator.applyCustomCorrections(
+                                        TranscriptDeduplicator.formatWords(
+                                            words = event.words,
+                                            needsLeadingSpace = false,
+                                            autoPunctuation = autoPunctuation,
+                                            autoCapitalize = autoCapitalize
+                                        ),
+                                        customCorrectionsText
+                                    ).trim()
+                                    val deduped = TranscriptDeduplicator.filterDuplicateCommit(
+                                        localCommitted.toString(),
+                                        formatted
+                                    ).trim()
+                                    if (deduped.isNotEmpty()) {
+                                        val fallbackMs = (localSamplesSent * 1000L) / WavStreamWriter.SAMPLE_RATE
+                                        val (startMs, endMs) = AudioRecordingsCodec.estimateWordTimeRangeMs(
+                                            words = event.words,
+                                            segmentBaseOffsetMs = activeBaseOffsetMs,
+                                            fallbackStartMs = activeBaseOffsetMs,
+                                            fallbackEndMs = fallbackMs.coerceAtLeast(activeBaseOffsetMs + 500L)
+                                        )
+                                        collectedSegments.add(
+                                            TimedTranscriptSegment(
+                                                text = deduped,
+                                                startMs = startMs,
+                                                endMs = endMs
+                                            )
+                                        )
+                                        localCommitted.append(" ").append(deduped)
+                                        segmentHasCommit = true
+                                    }
+                                }
+                            }
+                            is TinyAsrEngineEvent.SegmentRollover -> {
+                                activeBaseOffsetMs = if (event.totalSamples > 0L) {
+                                    (event.totalSamples * 1000L) / WavStreamWriter.SAMPLE_RATE
+                                } else {
+                                    (localSamplesSent * 1000L) / WavStreamWriter.SAMPLE_RATE
+                                }
+                                segmentHasCommit = false
+                            }
+                            TinyAsrEngineEvent.SessionStopped -> {
+                                stoppedDeferred.complete(Unit)
+                            }
+                            is TinyAsrEngineEvent.Error -> {
+                                _state.update { it.copy(errorMessage = event.message) }
+                                stoppedDeferred.complete(Unit)
+                            }
+                            else -> Unit
+                        }
+                    }
+                }
+
+                // Fallback streaming offline re-transcription with highest accuracy (beam 4)
+                engine.startSession(
+                    fileName = fileName,
+                    langsCsv = langsCsv,
+                    startLang = variant.code,
+                    beamWidth = 4,
+                    preserveAllAudio = true
+                )
+                delay(180L)
+
+                withContext(Dispatchers.IO) {
+                    WavStreamWriter.readPcm16Chunks(
+                        wavFile = wavFile,
+                        chunkSamples = 3200
+                    ) { samples, count, progress ->
+                        if (reTranscribeJob?.isActive != true) return@readPcm16Chunks false
+                        while (reTranscribeJob?.isActive == true && engine.pendingAudioMs > 1_200) {
+                            delay(35L)
+                        }
+                        if (reTranscribeJob?.isActive != true) return@readPcm16Chunks false
+                        engine.pushPcm16(samples, count)
+                        localSamplesSent += count.toLong()
+                        _state.update { cur ->
+                            if (cur.phase is RecorderPhase.ReTranscribing) {
+                                cur.copy(
+                                    phase = cur.phase.copy(progress = (progress * 0.95f).coerceIn(0f, 0.95f))
+                                )
+                            } else cur
+                        }
+                        delay(15L)
+                        true
+                    }
+                }
+
+                engine.stopSession()
+                _state.update { cur ->
+                    if (cur.phase is RecorderPhase.ReTranscribing) {
+                        cur.copy(phase = cur.phase.copy(progress = 0.98f))
+                    } else cur
+                }
+                val drainTimeoutMs = (entry.durationMs.coerceAtLeast(10_000L) * 2L).coerceIn(15_000L, 120_000L)
+                withTimeoutOrNull(drainTimeoutMs) { stoppedDeferred.await() }
+                delay(120L)
+                collectorJob.cancel()
             }
-            delay(850L)
-            collectorJob.cancel()
 
             recordingsStore.updateTranscript(
                 id = entry.id,
@@ -678,6 +808,9 @@ class RecordingSessionController(
         if (_state.value.phase is RecorderPhase.ReTranscribing) {
             reTranscribeJob?.cancel()
             reTranscribeJob = null
+            if (engine.supportsFileApi) {
+                engine.cancelFileTranscribe()
+            }
             engine.stopSession()
             _state.update {
                 it.copy(
@@ -686,6 +819,55 @@ class RecordingSessionController(
                 )
             }
         }
+    }
+
+    private fun parseFilePieceToSegment(
+        json: String,
+        customCorrectionsText: String,
+        autoPunctuation: Boolean,
+        autoCapitalize: Boolean
+    ): TimedTranscriptSegment? {
+        return runCatching {
+            val arr = JSONArray(json)
+            if (arr.length() == 0) return null
+            val sb = StringBuilder()
+            var startMs = Long.MAX_VALUE
+            var endMs = 0L
+            for (i in 0 until arr.length()) {
+                val obj = arr.optJSONObject(i) ?: continue
+                val rawText = obj.optString("text", "")
+                if (rawText.isEmpty()) continue
+                val sSec = obj.optDouble("start", -1.0)
+                val eSec = obj.optDouble("end", -1.0)
+                if (sSec >= 0.0) {
+                    val ms = (sSec * 1000.0).toLong()
+                    if (ms < startMs) startMs = ms
+                }
+                if (eSec >= 0.0) {
+                    val ms = (eSec * 1000.0).toLong()
+                    if (ms > endMs) endMs = ms
+                }
+                val isPunct = rawText.all { it in ".,!?;:،؛。？！" }
+                if (!autoPunctuation && isPunct) continue
+                if (sb.isNotEmpty() && !isPunct && !sb.endsWith(" ") && !rawText.startsWith(" ")) {
+                    sb.append(' ')
+                }
+                sb.append(rawText)
+            }
+            var text = TranscriptDeduplicator.applyCustomCorrections(sb.toString().trim(), customCorrectionsText)
+            if (!autoCapitalize && text.isNotEmpty()) {
+                val firstLetter = text.indexOfFirst { !it.isWhitespace() }
+                if (firstLetter >= 0 && text[firstLetter].isUpperCase()) {
+                    text = text.substring(0, firstLetter) +
+                        text[firstLetter].lowercaseChar() +
+                        text.substring(firstLetter + 1)
+                }
+            }
+            if (text.isBlank()) return null
+            val safeStart = if (startMs == Long.MAX_VALUE) 0L else startMs.coerceAtLeast(0L)
+            val safeEnd = endMs.coerceAtLeast(safeStart + 500L)
+            TimedTranscriptSegment(text = text, startMs = safeStart, endMs = safeEnd)
+        }.getOrNull()
     }
 
     fun renameRecording(id: String, newTitle: String) {
@@ -780,12 +962,20 @@ class RecordingSessionController(
                         ).trim()
                         _state.update { it.copy(livePartialText = text) }
                     }
-                    TinyAsrEngineEvent.SegmentRollover -> {
-                        segmentBaseOffsetMs = wavWriter?.durationMs ?: _state.value.elapsedMs
+                    is TinyAsrEngineEvent.SegmentRollover -> {
+                        segmentBaseOffsetMs = if (event.totalSamples > 0L) {
+                            (event.totalSamples * 1000L) / WavStreamWriter.SAMPLE_RATE
+                        } else {
+                            wavWriter?.durationMs ?: _state.value.elapsedMs
+                        }
                         segmentCommittedBuilder = StringBuilder()
+                    }
+                    TinyAsrEngineEvent.SessionStopped -> {
+                        liveStoppedDeferred?.complete(Unit)
                     }
                     is TinyAsrEngineEvent.Error -> {
                         _state.update { it.copy(errorMessage = event.message) }
+                        liveStoppedDeferred?.complete(Unit)
                     }
                     else -> Unit
                 }

@@ -18,6 +18,8 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.AutoAwesome
+import androidx.compose.material.icons.rounded.FileDownload
+import androidx.compose.material.icons.rounded.FileUpload
 import androidx.compose.material.icons.rounded.FolderOpen
 import androidx.compose.material.icons.rounded.SwapHoriz
 import androidx.compose.material3.DropdownMenu
@@ -72,6 +74,9 @@ fun SettingsScreen(
     onDecodingBeamWidthChange: (Int) -> Unit,
     onAudioPreprocessingChange: (Boolean) -> Unit,
     onCustomCorrectionsChange: (String) -> Unit,
+    onCaptionGroupGapSecondsChange: (Float) -> Unit = {},
+    onExportCorrections: () -> Unit = {},
+    onImportCorrections: () -> Unit = {},
     onOpenModels: () -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -117,6 +122,8 @@ fun SettingsScreen(
                     onDecodingBeamWidthChange = onDecodingBeamWidthChange,
                     onAudioPreprocessingChange = onAudioPreprocessingChange,
                     onCustomCorrectionsChange = onCustomCorrectionsChange,
+                    onExportCorrections = onExportCorrections,
+                    onImportCorrections = onImportCorrections,
                     onOpenModels = onOpenModels
                 )
             }
@@ -328,6 +335,43 @@ fun SettingsScreen(
                             testTag = "pref_auto_save_history",
                             onCheckedChange = onAutoSaveHistoryChange
                         )
+                        HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp))
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 16.dp, vertical = 14.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    text = "Caption Grouping Gap",
+                                    style = MaterialTheme.typography.titleMedium
+                                )
+                                Text(
+                                    text = "${preferences.captionGroupGapSeconds.roundToInt()}s",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.primary
+                                )
+                            }
+                            Text(
+                                text = "Start a new caption paragraph after this much silence.",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                            Slider(
+                                value = preferences.captionGroupGapSeconds.coerceIn(2f, 10f),
+                                onValueChange = { onCaptionGroupGapSecondsChange(it.roundToInt().toFloat()) },
+                                valueRange = 2f..10f,
+                                steps = 7,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .testTag("caption_group_gap_slider")
+                            )
+                        }
                     }
                 }
             }
@@ -402,26 +446,29 @@ private fun AccuracyAndQualityCard(
     onDecodingBeamWidthChange: (Int) -> Unit,
     onAudioPreprocessingChange: (Boolean) -> Unit,
     onCustomCorrectionsChange: (String) -> Unit,
+    onExportCorrections: () -> Unit,
+    onImportCorrections: () -> Unit,
     onOpenModels: () -> Unit
 ) {
     var draftCorrections by remember { mutableStateOf(preferences.customCorrectionsText) }
-    var initializedFromPrefs by remember { mutableStateOf(false) }
+    var lastSavedCorrections by remember { mutableStateOf(preferences.customCorrectionsText) }
 
     LaunchedEffect(preferences.customCorrectionsText) {
-        if (!initializedFromPrefs) {
+        if (preferences.customCorrectionsText != lastSavedCorrections) {
+            lastSavedCorrections = preferences.customCorrectionsText
             draftCorrections = preferences.customCorrectionsText
-            initializedFromPrefs = true
         }
     }
 
     LaunchedEffect(draftCorrections) {
-        if (initializedFromPrefs && draftCorrections != preferences.customCorrectionsText) {
+        if (draftCorrections != lastSavedCorrections) {
             delay(450L)
+            lastSavedCorrections = draftCorrections
             onCustomCorrectionsChange(draftCorrections)
         }
     }
 
-    val isDirty = draftCorrections != preferences.customCorrectionsText
+    val isDirty = draftCorrections != lastSavedCorrections
 
     ElevatedCard(
         shape = RoundedCornerShape(20.dp),
@@ -472,7 +519,7 @@ private fun AccuracyAndQualityCard(
                     }
                 }
                 Text(
-                    text = "Higher beam width explores more word candidates for better accuracy. Recorder re-transcription always uses Beam 4 with zero dropped chunks.",
+                    text = "Higher beam width explores more word candidates for better accuracy. During long live speech, VoxPad automatically steps down to Beam 1 if needed so words stay responsive without dropping.",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
@@ -563,6 +610,34 @@ private fun AccuracyAndQualityCard(
                         .fillMaxWidth()
                         .testTag("pref_custom_corrections")
                 )
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    OutlinedButton(
+                        onClick = onExportCorrections,
+                        modifier = Modifier.testTag("export_corrections_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.FileUpload,
+                            contentDescription = null,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(modifier = Modifier.size(6.dp))
+                        Text("Export .txt")
+                    }
+                    OutlinedButton(
+                        onClick = onImportCorrections,
+                        modifier = Modifier.testTag("import_corrections_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.FileDownload,
+                            contentDescription = null,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(modifier = Modifier.size(6.dp))
+                        Text("Import .txt")
+                    }
+                }
             }
         }
     }

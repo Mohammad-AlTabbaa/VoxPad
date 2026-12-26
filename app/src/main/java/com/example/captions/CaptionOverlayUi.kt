@@ -19,11 +19,13 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Close
@@ -32,6 +34,8 @@ import androidx.compose.material.icons.rounded.DeleteSweep
 import androidx.compose.material.icons.rounded.GraphicEq
 import androidx.compose.material.icons.rounded.History
 import androidx.compose.material.icons.rounded.Mic
+import androidx.compose.material.icons.rounded.Pause
+import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Remove
 import androidx.compose.material.icons.rounded.SwapHoriz
 import androidx.compose.material.icons.rounded.VolumeUp
@@ -83,6 +87,7 @@ fun CaptionOverlayRoot(
     onClearSession: () -> Unit,
     onCopy: () -> Unit,
     onOpenHistory: () -> Unit,
+    onTogglePause: () -> Unit = {},
     onToggleMinimize: () -> Unit,
     onStopAndSave: () -> Unit,
     onDragDelta: (dx: Float, dy: Float) -> Unit,
@@ -109,6 +114,7 @@ fun CaptionOverlayRoot(
                 onClearSession = onClearSession,
                 onCopy = onCopy,
                 onOpenHistory = onOpenHistory,
+                onTogglePause = onTogglePause,
                 onMinimize = onToggleMinimize,
                 onStopAndSave = onStopAndSave,
                 onDragDelta = onDragDelta,
@@ -212,21 +218,30 @@ private fun ExpandedCaptionCardOverlay(
     onClearSession: () -> Unit,
     onCopy: () -> Unit,
     onOpenHistory: () -> Unit,
+    onTogglePause: () -> Unit,
     onMinimize: () -> Unit,
     onStopAndSave: () -> Unit,
     onDragDelta: (Float, Float) -> Unit,
     onResizeDelta: (Float, Float) -> Unit
 ) {
-    val scrollState = rememberScrollState()
+    val listState = rememberLazyListState()
     val visibleGroups = remember(state.speechGroups) {
         state.speechGroups.filter { !it.isEmpty }
     }
-    LaunchedEffect(state.fullText, visibleGroups.size) {
-        scrollState.animateScrollTo(scrollState.maxValue)
+    val tailTextLen = visibleGroups.lastOrNull()?.fullText?.length ?: 0
+    LaunchedEffect(visibleGroups.size) {
+        if (visibleGroups.isNotEmpty()) {
+            listState.animateScrollToItem(visibleGroups.lastIndex)
+        }
+    }
+    LaunchedEffect(tailTextLen) {
+        if (visibleGroups.isNotEmpty()) {
+            listState.scrollToItem(visibleGroups.lastIndex, scrollOffset = Int.MAX_VALUE / 2)
+        }
     }
 
     val pulseSize by animateDpAsState(
-        targetValue = (8 + (state.amplitude * 6f).toInt()).dp,
+        targetValue = if (state.isPaused) 8.dp else (8 + (state.amplitude * 6f).toInt()).dp,
         animationSpec = spring(stiffness = Spring.StiffnessMediumLow),
         label = "pulse_dot"
     )
@@ -303,6 +318,23 @@ private fun ExpandedCaptionCardOverlay(
 
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     IconButton(
+                        onClick = onTogglePause,
+                        modifier = Modifier
+                            .minimumInteractiveComponentSize()
+                            .testTag("overlay_pause_button")
+                    ) {
+                        Icon(
+                            imageVector = if (state.isPaused) Icons.Rounded.PlayArrow else Icons.Rounded.Pause,
+                            contentDescription = if (state.isPaused) "Resume captions" else "Pause captions",
+                            tint = if (state.isPaused) {
+                                MaterialTheme.colorScheme.primary
+                            } else {
+                                MaterialTheme.colorScheme.onSurfaceVariant
+                            },
+                            modifier = Modifier.size(19.dp)
+                        )
+                    }
+                    IconButton(
                         onClick = onClearSession,
                         enabled = visibleGroups.isNotEmpty(),
                         modifier = Modifier
@@ -376,39 +408,46 @@ private fun ExpandedCaptionCardOverlay(
                 }
             }
 
-            // Grouped Live Caption Viewport (height controlled by user resize drag)
-            Column(
+            // Grouped Live Caption Viewport (LazyColumn avoids laying out all history on each partial update)
+            Box(
                 modifier = Modifier
                     .fillMaxWidth()
                     .height(viewportHeight)
-                    .padding(horizontal = 12.dp, vertical = 10.dp)
-                    .verticalScroll(scrollState),
-                verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 when {
                     state.errorMessage != null -> {
                         Text(
                             text = state.errorMessage,
                             style = MaterialTheme.typography.bodyMedium,
-                            color = MaterialTheme.colorScheme.error
+                            color = MaterialTheme.colorScheme.error,
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp)
                         )
                     }
                     visibleGroups.isEmpty() -> {
                         Text(
                             text = state.statusMessage
-                                ?: if (state.isDetectingLanguage) {
+                                ?: if (state.isPaused) {
+                                    "Captions paused — tap Play to resume"
+                                } else if (state.isDetectingLanguage) {
                                     stringResource(R.string.captions_detecting)
                                 } else {
                                     "Listening to ${state.activeApp.displayName}…"
                                 },
                             style = MaterialTheme.typography.bodyLarge,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            modifier = Modifier.padding(vertical = 8.dp, horizontal = 4.dp)
+                            modifier = Modifier.padding(horizontal = 16.dp, vertical = 18.dp)
                         )
                     }
                     else -> {
-                        visibleGroups.forEach { group ->
-                            SpeechGroupBubble(group = group)
+                        LazyColumn(
+                            state = listState,
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            items(visibleGroups, key = { it.id }) { group ->
+                                SpeechGroupBubble(group = group)
+                            }
                         }
                     }
                 }
@@ -431,7 +470,10 @@ private fun ExpandedCaptionCardOverlay(
                         modifier = Modifier
                             .size(pulseSize)
                             .clip(CircleShape)
-                            .background(MaterialTheme.colorScheme.error)
+                            .background(
+                                if (state.isPaused) MaterialTheme.colorScheme.outline
+                                else MaterialTheme.colorScheme.error
+                            )
                     )
                 }
 
@@ -502,6 +544,23 @@ private fun ExpandedCaptionCardOverlay(
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
+
+                if (state.isAutoThrottled) {
+                    Surface(
+                        shape = RoundedCornerShape(6.dp),
+                        color = MaterialTheme.colorScheme.tertiaryContainer
+                    ) {
+                        Text(
+                            text = "B1",
+                            style = MaterialTheme.typography.labelSmall,
+                            fontWeight = FontWeight.Bold,
+                            color = MaterialTheme.colorScheme.onTertiaryContainer,
+                            maxLines = 1,
+                            softWrap = false,
+                            modifier = Modifier.padding(horizontal = 5.dp, vertical = 2.dp)
                         )
                     }
                 }

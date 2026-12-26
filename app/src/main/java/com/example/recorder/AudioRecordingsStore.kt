@@ -262,6 +262,68 @@ object AudioRecordingsCodec {
             String.format(Locale.US, "%02d:%02d", mins, secs)
         }
     }
+
+    fun formatSrtTimestamp(millis: Long): String {
+        val safe = millis.coerceAtLeast(0L)
+        val hours = safe / 3_600_000L
+        val mins = (safe % 3_600_000L) / 60_000L
+        val secs = (safe % 60_000L) / 1_000L
+        val ms = safe % 1_000L
+        return String.format(Locale.US, "%02d:%02d:%02d,%03d", hours, mins, secs, ms)
+    }
+
+    fun formatVttTimestamp(millis: Long): String {
+        val safe = millis.coerceAtLeast(0L)
+        val hours = safe / 3_600_000L
+        val mins = (safe % 3_600_000L) / 60_000L
+        val secs = (safe % 60_000L) / 1_000L
+        val ms = safe % 1_000L
+        return String.format(Locale.US, "%02d:%02d:%02d.%03d", hours, mins, secs, ms)
+    }
+
+    private fun subtitleSegmentsFor(entry: AudioRecordingEntry): List<TimedTranscriptSegment> {
+        if (entry.manualTextOverride.isNullOrBlank() && entry.segments.isNotEmpty()) {
+            return entry.segments.filter { it.text.isNotBlank() }
+        }
+        val text = entry.fullText.trim()
+        if (text.isEmpty()) return emptyList()
+        return listOf(
+            TimedTranscriptSegment(
+                text = text,
+                startMs = 0L,
+                endMs = entry.durationMs.coerceAtLeast(2_000L)
+            )
+        )
+    }
+
+    fun formatSrt(entry: AudioRecordingEntry): String {
+        val segs = subtitleSegmentsFor(entry)
+        if (segs.isEmpty()) return ""
+        return buildString {
+            segs.forEachIndexed { idx, seg ->
+                val endMs = seg.endMs.coerceAtLeast(seg.startMs + 500L)
+                appendLine(idx + 1)
+                appendLine("${formatSrtTimestamp(seg.startMs)} --> ${formatSrtTimestamp(endMs)}")
+                appendLine(seg.text.trim())
+                if (idx < segs.lastIndex) appendLine()
+            }
+        }
+    }
+
+    fun formatVtt(entry: AudioRecordingEntry): String {
+        val segs = subtitleSegmentsFor(entry)
+        if (segs.isEmpty()) return ""
+        return buildString {
+            appendLine("WEBVTT")
+            appendLine()
+            segs.forEachIndexed { idx, seg ->
+                val endMs = seg.endMs.coerceAtLeast(seg.startMs + 500L)
+                appendLine("${formatVttTimestamp(seg.startMs)} --> ${formatVttTimestamp(endMs)}")
+                appendLine(seg.text.trim())
+                if (idx < segs.lastIndex) appendLine()
+            }
+        }
+    }
 }
 
 class AudioRecordingsStore(private val context: Context) {
@@ -406,6 +468,27 @@ class AudioRecordingsStore(private val context: Context) {
             shareCacheDir.mkdirs()
             txtFile.writeText(body, Charsets.UTF_8)
             FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", txtFile)
+        }.getOrNull()
+    }
+
+    fun createSubtitleShareUri(entry: AudioRecordingEntry, isVtt: Boolean): Uri? {
+        val body = if (isVtt) {
+            AudioRecordingsCodec.formatVtt(entry)
+        } else {
+            AudioRecordingsCodec.formatSrt(entry)
+        }
+        if (body.isBlank()) return null
+        val safeName = entry.title
+            .replace(Regex("[^a-zA-Z0-9_-]+"), "_")
+            .trim('_')
+            .take(40)
+            .ifBlank { "subtitles" }
+        val ext = if (isVtt) "vtt" else "srt"
+        val subFile = File(shareCacheDir, "${safeName}_${entry.id.take(6)}.$ext")
+        return runCatching {
+            shareCacheDir.mkdirs()
+            subFile.writeText(body, Charsets.UTF_8)
+            FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", subFile)
         }.getOrNull()
     }
 

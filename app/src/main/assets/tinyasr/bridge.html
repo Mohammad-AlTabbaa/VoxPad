@@ -13,25 +13,39 @@ const workerCode = `
 let x = null;
 const models = {};
 let sessionBeam = 2;
+let pendingBeam = null;
 let S = 0, M = 0;
+let F = 0;
+let fileCancelRequested = false;
+let fileTimer = 0;
 let MEM = null;
 let vad = null, para = null;
 let currentFile = "";
 let currentLangs = "";
 let currentStart = "";
 let sessionSamples = 0;
-const SOFT_ROLLOVER_SAMPLES = 16000 * 18; // Prefer rolling over at quiet pauses after ~18s
-const HARD_ROLLOVER_SAMPLES = 16000 * 24; // Hard cap ~24s after a commit for bounded latency
+let totalProcessedSamples = 0;
+let quietRunSamples = 0;
+
+// Bounded segment windows tuned for real-time mobile WASM (prevents O(N^2) slowdown on long speech)
+const SOFT_ROLLOVER_SAMPLES = 16000 * 9;   // Ideal clean rollover after ~9s on commit + quiet pause
+const MID_ROLLOVER_SAMPLES = 16000 * 12;   // Rollover after ~12s on any commit or brief quiet pause
+const HARD_ROLLOVER_SAMPLES = 16000 * 16;  // Hard cap ~16s (flushes via session_finish so zero words drop)
+const QUIET_RMS_THRESHOLD = 0.028;
+const QUIET_RUN_ROLLOVER_SAMPLES = 16000 * 0.25; // ~250ms quiet gap
+
+const utf8Enc = new TextEncoder();
+const utf8Dec = new TextDecoder();
 
 const mem = () => new Uint8Array(MEM.buffer);
 function put(b) { const p = x.tinyasr_alloc(b.length); mem().set(b, p); return [p, b.length]; }
-function cstr(s) { return put(new TextEncoder().encode(s + "\\0")); }
+function cstr(s) { return put(utf8Enc.encode(s + "\\0")); }
 function str(p) {
   if (!p) return null;
   const m = mem();
   let e = p;
   while (m[e]) e++;
-  return new TextDecoder().decode(m.slice(p, e));
+  return utf8Dec.decode(m.subarray(p, e));
 }
 function free([p, n]) { x.tinyasr_dealloc(p, n); }
 function withPcm(a, f) {
@@ -40,7 +54,23 @@ function withPcm(a, f) {
   try { return f(p); } finally { x.tinyasr_dealloc(p, a.length * 4); }
 }
 
-function loadModel(file, buf) {
+function evictModelsExcept(keepSet) {
+  if (!x || typeof x.tinyasr_free !== "function") return;
+  const keys = Object.keys(models);
+  for (let i = 0; i < keys.length; i++) {
+    const k = keys[i];
+    if (keepSet.has(k)) continue;
+    if (k === currentFile && (S || F)) continue;
+    try { x.tinyasr_free(models[k]); } catch (_) {}
+    delete models[k];
+    postMessage({ type: "unloaded", file: k });
+  }
+}
+
+function loadModel(file, buf, evictOthers) {
+  if (evictOthers) {
+    evictModelsExcept(new Set([file]));
+  }
   if (models[file]) return;
   const a = put(new Uint8Array(buf));
   const v = put(vad);
@@ -64,15 +94,20 @@ function loadModel(file, buf) {
 function openSession() {
   M = models[currentFile];
   if (!M) throw new Error("Model not loaded: " + currentFile);
+  if (pendingBeam !== null) {
+    sessionBeam = pendingBeam;
+    pendingBeam = null;
+  }
   const l = cstr(currentLangs);
   const s0 = currentStart ? cstr(currentStart) : null;
   S = x.tinyasr_session_new(M, l[0], s0 ? s0[0] : 0, x.tinyasr_clock(), sessionBeam, 0);
   free(l);
   if (s0) free(s0);
   sessionSamples = 0;
+  quietRunSamples = 0;
 }
 
-function stopSession() {
+function flushAndFreeSession() {
   if (!S) return;
   const raw = str(x.tinyasr_session_finish(S));
   if (raw) {
@@ -82,6 +117,63 @@ function stopSession() {
   x.tinyasr_session_free(S);
   S = 0;
   sessionSamples = 0;
+  quietRunSamples = 0;
+}
+
+function stopFileTranscribe() {
+  if (fileTimer) {
+    clearTimeout(fileTimer);
+    fileTimer = 0;
+  }
+  if (F) {
+    try { x.tinyasr_file_free(F); } catch (_) {}
+    F = 0;
+  }
+  fileCancelRequested = false;
+}
+
+function stepFileTranscribe() {
+  fileTimer = 0;
+  if (!F) return;
+  if (fileCancelRequested) {
+    stopFileTranscribe();
+    postMessage({ type: "file_done", cancelled: true, lang: "" });
+    return;
+  }
+  try {
+    const raw = str(x.tinyasr_file_next(F));
+    const prog = typeof x.tinyasr_file_progress === "function" ? x.tinyasr_file_progress(F) : 0;
+    if (raw) {
+      postMessage({
+        type: "file_piece",
+        json: raw,
+        progress: Math.max(0, Math.min(1, isFinite(prog) ? prog : 0))
+      });
+      fileTimer = setTimeout(stepFileTranscribe, 0);
+    } else {
+      const lang = typeof x.tinyasr_file_lang === "function" ? (str(x.tinyasr_file_lang(F)) || "") : "";
+      stopFileTranscribe();
+      postMessage({ type: "file_done", cancelled: false, lang });
+    }
+  } catch (err) {
+    stopFileTranscribe();
+    postMessage({ type: "error", text: String(err && err.stack ? err.stack : err) });
+    postMessage({ type: "file_done", cancelled: true, lang: "" });
+  }
+}
+
+function rolloverSession() {
+  // Always flush remaining open/tail words before opening a fresh bounded session
+  flushAndFreeSession();
+  openSession();
+  postMessage({ type: "segment_rollover", totalSamples: totalProcessedSamples });
+}
+
+function shouldRollOver(hasCommit, quietPause) {
+  if (sessionSamples >= SOFT_ROLLOVER_SAMPLES && hasCommit && quietPause) return true;
+  if (sessionSamples >= MID_ROLLOVER_SAMPLES && (hasCommit || quietRunSamples >= QUIET_RUN_ROLLOVER_SAMPLES)) return true;
+  if (sessionSamples >= HARD_ROLLOVER_SAMPLES) return true;
+  return false;
 }
 
 onmessage = ev => {
@@ -93,53 +185,90 @@ onmessage = ev => {
       para = m.para ? new Uint8Array(m.para) : null;
       x = new WebAssembly.Instance(new WebAssembly.Module(m.wasm), { env: { now } }).exports;
       MEM = x.memory;
-      postMessage({ type: "ready" });
+      postMessage({
+        type: "ready",
+        hasFileApi: typeof x.tinyasr_file_new === "function" && typeof x.tinyasr_file_next === "function"
+      });
     } else if (m.type === "model") {
       const t = performance.now();
-      loadModel(m.file, m.buf);
+      loadModel(m.file, m.buf, Boolean(m.evictOthers));
       postMessage({ type: "loaded", file: m.file, ms: Math.round(performance.now() - t) });
+    } else if (m.type === "evict") {
+      evictModelsExcept(new Set(m.keep || []));
     } else if (m.type === "start") {
-      stopSession();
+      stopFileTranscribe();
+      flushAndFreeSession();
       currentFile = m.file;
       currentLangs = m.langs || "";
       currentStart = m.start || "";
       sessionBeam = Math.max(1, Math.min(4, m.beam || 2));
+      pendingBeam = null;
+      totalProcessedSamples = 0;
       openSession();
       postMessage({ type: "started", file: m.file });
+    } else if (m.type === "set_beam") {
+      const next = Math.max(1, Math.min(4, m.beam || 1));
+      pendingBeam = (next !== sessionBeam) ? next : null;
     } else if (m.type === "audio") {
-      if (S) {
-        sessionSamples += m.x.length;
+      const t0 = performance.now();
+      const samples = m.x.length;
+      if (S && samples > 0) {
+        sessionSamples += samples;
+        totalProcessedSamples += samples;
         let sq = 0;
-        for (let i = 0; i < m.x.length; i++) sq += m.x[i] * m.x[i];
-        const chunkRms = m.x.length > 0 ? Math.sqrt(sq / m.x.length) : 0;
-        const raw = str(withPcm(m.x, p => x.tinyasr_session_push(S, p, m.x.length)));
+        for (let i = 0; i < samples; i++) sq += m.x[i] * m.x[i];
+        const chunkRms = Math.sqrt(sq / samples);
+        const quietPause = chunkRms < QUIET_RMS_THRESHOLD;
+        if (quietPause) {
+          quietRunSamples += samples;
+        } else {
+          quietRunSamples = 0;
+        }
+
+        let hasCommit = false;
+        const raw = str(withPcm(m.x, p => x.tinyasr_session_push(S, p, samples)));
         if (raw) {
           const parsed = JSON.parse(raw);
           if (parsed && parsed.length) {
             postMessage({ type: "events", ev: parsed });
-            const hasCommit = parsed.some(e => e.type === "commit");
-            const quietPause = chunkRms < 0.025;
-            const shouldRoll = hasCommit && (
-              (sessionSamples >= SOFT_ROLLOVER_SAMPLES && quietPause) ||
-              sessionSamples >= HARD_ROLLOVER_SAMPLES
-            );
-            if (shouldRoll) {
-              x.tinyasr_session_free(S);
-              S = 0;
-              openSession();
-              postMessage({ type: "segment_rollover" });
+            for (let i = 0; i < parsed.length; i++) {
+              if (parsed[i].type === "commit") { hasCommit = true; break; }
             }
           }
         }
+        // Check rollover even when raw is empty so continuous speech never grows unbounded
+        if (shouldRollOver(hasCommit, quietPause)) {
+          rolloverSession();
+        }
       }
-      postMessage({ type: "audio_ack" });
+      postMessage({
+        type: "audio_ack",
+        pushMs: Math.round(performance.now() - t0),
+        samples
+      });
     } else if (m.type === "stop") {
-      stopSession();
+      flushAndFreeSession();
       postMessage({ type: "stopped" });
+    } else if (m.type === "file_start") {
+      stopFileTranscribe();
+      flushAndFreeSession();
+      currentFile = m.file;
+      M = models[currentFile];
+      if (!M) throw new Error("Model not loaded: " + currentFile);
+      const langs = cstr(m.langs || "");
+      const beam = Math.max(1, Math.min(4, m.beam || 4));
+      // tinyasr_file_new copies pcm internally, so freeing the temp buffer immediately halves peak WASM RAM
+      F = withPcm(m.pcm, p => x.tinyasr_file_new(M, p, m.pcm.length, langs[0], beam));
+      free(langs);
+      if (!F) throw new Error("tinyasr_file_new returned null");
+      fileCancelRequested = false;
+      stepFileTranscribe();
+    } else if (m.type === "file_cancel") {
+      fileCancelRequested = true;
     }
   } catch (err) {
     postMessage({ type: "error", text: String(err && err.stack ? err.stack : err) });
-    postMessage({ type: "audio_ack" });
+    postMessage({ type: "audio_ack", pushMs: 0, samples: 0 });
   }
 };
 `;
@@ -147,12 +276,25 @@ onmessage = ev => {
 let worker = null;
 const loadedFiles = new Set();
 
-// Coalescing audio buffer with strict 1-in-flight backpressure so Web Worker never queues up
+// Strict 1-in-flight backpressure with bounded slice sizes to prevent multi-second lag spirals
 let workerBusy = false;
+let stopRequested = false;
 let pendingFloatChunks = [];
 let pendingSampleCount = 0;
 let preserveAllAudio = false;
-const MAX_PENDING_SAMPLES = 16000 * 4; // Cap live backlog at 4s max
+let requestedBeam = 2;
+let effectiveBeam = 2;
+let slowStreak = 0;
+let fastStreak = 0;
+
+// Staged PCM buffers for native tinyasr_file_new full-context pass
+let fileUploadChunks = [];
+let fileUploadSamples = 0;
+let fileUploadMeta = null;
+
+const MAX_PENDING_SAMPLES = 16000 * 6;        // Emergency live cap (6s); adaptive beam keeps us far below this
+const MAX_LIVE_PUSH_SAMPLES = 16000 * 0.6;    // 600ms max per live WASM push
+const MAX_OFFLINE_PUSH_SAMPLES = 16000 * 0.8; // 800ms max per offline WASM push
 
 function notifyAndroid(method, ...args) {
   if (window.AndroidBridge && typeof window.AndroidBridge[method] === "function") {
@@ -160,27 +302,99 @@ function notifyAndroid(method, ...args) {
   }
 }
 
+function reportBacklog() {
+  notifyAndroid("onBacklogMs", Math.round((pendingSampleCount * 1000) / 16000));
+}
+
+function reportBeam() {
+  notifyAndroid("onAdaptiveBeamChanged", effectiveBeam, requestedBeam);
+}
+
 function clearPendingAudio() {
   pendingFloatChunks = [];
   pendingSampleCount = 0;
 }
 
-function flushNextAudioBatch() {
-  if (!worker || workerBusy || pendingSampleCount === 0) return;
-  let merged;
-  if (pendingFloatChunks.length === 1) {
-    merged = pendingFloatChunks[0];
-  } else {
-    merged = new Float32Array(pendingSampleCount);
-    let offset = 0;
-    for (let i = 0; i < pendingFloatChunks.length; i++) {
-      merged.set(pendingFloatChunks[i], offset);
-      offset += pendingFloatChunks[i].length;
+function decodeBase64Pcm16ToFloat32(b64) {
+  const bin = atob(b64);
+  const len = bin.length;
+  const bytes = new Uint8Array(len);
+  for (let i = 0; i < len; i++) bytes[i] = bin.charCodeAt(i);
+  const view = new Int16Array(bytes.buffer);
+  const floats = new Float32Array(view.length);
+  for (let i = 0; i < view.length; i++) floats[i] = view[i] / 32768.0;
+  return floats;
+}
+
+function takePendingSamples(maxSamples) {
+  const take = Math.min(pendingSampleCount, maxSamples);
+  if (take <= 0) return null;
+  if (pendingFloatChunks.length === 1 && pendingFloatChunks[0].length <= take) {
+    const chunk = pendingFloatChunks.shift();
+    pendingSampleCount -= chunk.length;
+    return chunk;
+  }
+  const merged = new Float32Array(take);
+  let offset = 0;
+  while (offset < take && pendingFloatChunks.length > 0) {
+    const head = pendingFloatChunks[0];
+    const remaining = take - offset;
+    if (head.length <= remaining) {
+      merged.set(head, offset);
+      offset += head.length;
+      pendingFloatChunks.shift();
+    } else {
+      merged.set(head.subarray(0, remaining), offset);
+      pendingFloatChunks[0] = head.subarray(remaining);
+      offset += remaining;
     }
   }
-  clearPendingAudio();
+  pendingSampleCount -= offset;
+  return merged;
+}
+
+function maybeAdaptLiveBeam(pushMs, samples) {
+  if (preserveAllAudio || requestedBeam <= 1 || samples <= 0) return;
+  const audioMs = (samples * 1000) / 16000;
+  const rtf = audioMs > 0 ? pushMs / audioMs : 0;
+  const backlogMs = (pendingSampleCount * 1000) / 16000;
+
+  if (backlogMs > 1500 || rtf > 1.2) {
+    slowStreak++;
+    fastStreak = 0;
+    if (effectiveBeam > 1 && (backlogMs > 2200 || slowStreak >= 3)) {
+      effectiveBeam = 1;
+      worker.postMessage({ type: "set_beam", beam: 1 });
+      reportBeam();
+    }
+  } else if (backlogMs < 350 && rtf < 0.7) {
+    fastStreak++;
+    slowStreak = 0;
+    if (effectiveBeam < requestedBeam && fastStreak >= 6) {
+      effectiveBeam = requestedBeam;
+      worker.postMessage({ type: "set_beam", beam: requestedBeam });
+      reportBeam();
+    }
+  } else {
+    slowStreak = 0;
+  }
+}
+
+function flushNextAudioBatch() {
+  if (!worker || workerBusy) return;
+  if (pendingSampleCount === 0) {
+    if (stopRequested) {
+      stopRequested = false;
+      worker.postMessage({ type: "stop" });
+    }
+    return;
+  }
+  const maxSlice = preserveAllAudio ? MAX_OFFLINE_PUSH_SAMPLES : MAX_LIVE_PUSH_SAMPLES;
+  const batch = takePendingSamples(maxSlice);
+  if (!batch) return;
+  reportBacklog();
   workerBusy = true;
-  worker.postMessage({ type: "audio", x: merged }, [merged.buffer]);
+  worker.postMessage({ type: "audio", x: batch }, [batch.buffer]);
 }
 
 async function fetchBuf(url) {
@@ -210,10 +424,13 @@ async function boot() {
     worker.onmessage = ev => {
       const msg = ev.data;
       if (msg.type === "ready") {
-        notifyAndroid("onEngineReady");
+        notifyAndroid("onEngineReady", Boolean(msg.hasFileApi));
       } else if (msg.type === "loaded") {
         loadedFiles.add(msg.file);
         notifyAndroid("onModelLoaded", msg.file, msg.ms || 0);
+      } else if (msg.type === "unloaded") {
+        loadedFiles.delete(msg.file);
+        notifyAndroid("onModelUnloaded", msg.file);
       } else if (msg.type === "started") {
         workerBusy = false;
         flushNextAudioBatch();
@@ -221,14 +438,22 @@ async function boot() {
       } else if (msg.type === "events") {
         notifyAndroid("onEvents", JSON.stringify(msg.ev));
       } else if (msg.type === "segment_rollover") {
-        notifyAndroid("onSegmentRollover");
+        notifyAndroid("onSegmentRollover", msg.totalSamples || 0);
       } else if (msg.type === "audio_ack") {
         workerBusy = false;
+        maybeAdaptLiveBeam(msg.pushMs || 0, msg.samples || 0);
+        reportBacklog();
         flushNextAudioBatch();
       } else if (msg.type === "stopped") {
         workerBusy = false;
+        stopRequested = false;
         clearPendingAudio();
+        reportBacklog();
         notifyAndroid("onSessionStopped");
+      } else if (msg.type === "file_piece") {
+        notifyAndroid("onFilePiece", msg.json || "[]", msg.progress || 0);
+      } else if (msg.type === "file_done") {
+        notifyAndroid("onFileDone", msg.lang || "", Boolean(msg.cancelled));
       } else if (msg.type === "error") {
         workerBusy = false;
         notifyAndroid("onEngineError", msg.text || "Unknown worker error");
@@ -242,18 +467,26 @@ async function boot() {
   }
 }
 
-window.tinyAsrLoadModel = async function(fileName) {
+window.tinyAsrLoadModel = async function(fileName, evictOthers) {
   try {
     if (!worker) throw new Error("Engine not initialized");
     if (loadedFiles.has(fileName)) {
+      if (evictOthers) {
+        worker.postMessage({ type: "evict", keep: [fileName] });
+      }
       notifyAndroid("onModelLoaded", fileName, 0);
       return;
     }
     const buf = await fetchBuf(MODEL_BASE + encodeURIComponent(fileName));
-    worker.postMessage({ type: "model", file: fileName, buf }, [buf]);
+    worker.postMessage({ type: "model", file: fileName, buf, evictOthers: Boolean(evictOthers) }, [buf]);
   } catch (err) {
     notifyAndroid("onEngineError", String(err && err.message ? err.message : err));
   }
+};
+
+window.tinyAsrEvictOthers = function(keepFileName) {
+  if (!worker) return;
+  worker.postMessage({ type: "evict", keep: keepFileName ? [keepFileName] : [] });
 };
 
 window.tinyAsrStartSession = function(fileName, langsCsv, startLang, beam, preserveAll) {
@@ -263,27 +496,28 @@ window.tinyAsrStartSession = function(fileName, langsCsv, startLang, beam, prese
   }
   clearPendingAudio();
   workerBusy = false;
+  stopRequested = false;
   preserveAllAudio = Boolean(preserveAll);
+  requestedBeam = Math.max(1, Math.min(4, beam || 2));
+  effectiveBeam = requestedBeam;
+  slowStreak = 0;
+  fastStreak = 0;
+  reportBacklog();
+  reportBeam();
   worker.postMessage({
     type: "start",
     file: fileName,
     langs: langsCsv || "",
     start: startLang || "",
-    beam: beam || 2
+    beam: effectiveBeam
   });
 };
 
 window.tinyAsrPushPcmBase64 = function(b64) {
-  if (!worker) return;
-  const bin = atob(b64);
-  const len = bin.length;
-  const bytes = new Uint8Array(len);
-  for (let i = 0; i < len; i++) bytes[i] = bin.charCodeAt(i);
-  const view = new Int16Array(bytes.buffer);
-  const floats = new Float32Array(view.length);
-  for (let i = 0; i < view.length; i++) floats[i] = view[i] / 32768.0;
+  if (!worker || stopRequested) return;
+  const floats = decodeBase64Pcm16ToFloat32(b64);
 
-  // Drop oldest chunks only in live mode; preserve every sample for offline re-transcription
+  // Drop oldest chunks only as an emergency cap in live mode; preserve every sample offline
   if (!preserveAllAudio) {
     while (pendingSampleCount + floats.length > MAX_PENDING_SAMPLES && pendingFloatChunks.length > 0) {
       const dropped = pendingFloatChunks.shift();
@@ -292,13 +526,59 @@ window.tinyAsrPushPcmBase64 = function(b64) {
   }
   pendingFloatChunks.push(floats);
   pendingSampleCount += floats.length;
+  reportBacklog();
   flushNextAudioBatch();
 };
 
 window.tinyAsrStopSession = function() {
   if (!worker) return;
+  stopRequested = true;
   flushNextAudioBatch();
-  worker.postMessage({ type: "stop" });
+};
+
+// Native tinyasr_file_* chunked staging API for fast full-context recorded file transcription
+window.tinyAsrBeginFileTranscribe = function(fileName, langsCsv, beam) {
+  fileUploadChunks = [];
+  fileUploadSamples = 0;
+  fileUploadMeta = { file: fileName, langs: langsCsv || "", beam: Math.max(1, Math.min(4, beam || 4)) };
+};
+
+window.tinyAsrAppendFilePcmBase64 = function(b64) {
+  if (!fileUploadMeta) return;
+  const floats = decodeBase64Pcm16ToFloat32(b64);
+  fileUploadChunks.push(floats);
+  fileUploadSamples += floats.length;
+};
+
+window.tinyAsrRunFileTranscribe = function() {
+  if (!worker || !fileUploadMeta) {
+    notifyAndroid("onFileDone", "", true);
+    return;
+  }
+  const meta = fileUploadMeta;
+  const merged = new Float32Array(fileUploadSamples);
+  let offset = 0;
+  for (let i = 0; i < fileUploadChunks.length; i++) {
+    merged.set(fileUploadChunks[i], offset);
+    offset += fileUploadChunks[i].length;
+  }
+  fileUploadChunks = [];
+  fileUploadSamples = 0;
+  fileUploadMeta = null;
+  worker.postMessage({
+    type: "file_start",
+    file: meta.file,
+    langs: meta.langs,
+    beam: meta.beam,
+    pcm: merged
+  }, [merged.buffer]);
+};
+
+window.tinyAsrCancelFileTranscribe = function() {
+  fileUploadChunks = [];
+  fileUploadSamples = 0;
+  fileUploadMeta = null;
+  if (worker) worker.postMessage({ type: "file_cancel" });
 };
 
 boot();
