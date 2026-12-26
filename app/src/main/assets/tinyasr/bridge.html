@@ -12,7 +12,7 @@ const MODEL_BASE = "https://appassets.androidplatform.net/models/";
 const workerCode = `
 let x = null;
 const models = {};
-const BEAM = 1;
+let sessionBeam = 2;
 let S = 0, M = 0;
 let MEM = null;
 let vad = null, para = null;
@@ -20,7 +20,8 @@ let currentFile = "";
 let currentLangs = "";
 let currentStart = "";
 let sessionSamples = 0;
-const ROLLOVER_SAMPLES = 16000 * 14; // Keep re-decode buffer bounded (~14s) for constant O(1) latency
+const SOFT_ROLLOVER_SAMPLES = 16000 * 18; // Prefer rolling over at quiet pauses after ~18s
+const HARD_ROLLOVER_SAMPLES = 16000 * 24; // Hard cap ~24s after a commit for bounded latency
 
 const mem = () => new Uint8Array(MEM.buffer);
 function put(b) { const p = x.tinyasr_alloc(b.length); mem().set(b, p); return [p, b.length]; }
@@ -65,7 +66,7 @@ function openSession() {
   if (!M) throw new Error("Model not loaded: " + currentFile);
   const l = cstr(currentLangs);
   const s0 = currentStart ? cstr(currentStart) : null;
-  S = x.tinyasr_session_new(M, l[0], s0 ? s0[0] : 0, x.tinyasr_clock(), BEAM, 0);
+  S = x.tinyasr_session_new(M, l[0], s0 ? s0[0] : 0, x.tinyasr_clock(), sessionBeam, 0);
   free(l);
   if (s0) free(s0);
   sessionSamples = 0;
@@ -102,18 +103,27 @@ onmessage = ev => {
       currentFile = m.file;
       currentLangs = m.langs || "";
       currentStart = m.start || "";
+      sessionBeam = Math.max(1, Math.min(4, m.beam || 2));
       openSession();
       postMessage({ type: "started", file: m.file });
     } else if (m.type === "audio") {
       if (S) {
         sessionSamples += m.x.length;
+        let sq = 0;
+        for (let i = 0; i < m.x.length; i++) sq += m.x[i] * m.x[i];
+        const chunkRms = m.x.length > 0 ? Math.sqrt(sq / m.x.length) : 0;
         const raw = str(withPcm(m.x, p => x.tinyasr_session_push(S, p, m.x.length)));
         if (raw) {
           const parsed = JSON.parse(raw);
           if (parsed && parsed.length) {
             postMessage({ type: "events", ev: parsed });
             const hasCommit = parsed.some(e => e.type === "commit");
-            if (hasCommit && sessionSamples >= ROLLOVER_SAMPLES) {
+            const quietPause = chunkRms < 0.025;
+            const shouldRoll = hasCommit && (
+              (sessionSamples >= SOFT_ROLLOVER_SAMPLES && quietPause) ||
+              sessionSamples >= HARD_ROLLOVER_SAMPLES
+            );
+            if (shouldRoll) {
               x.tinyasr_session_free(S);
               S = 0;
               openSession();
@@ -141,7 +151,8 @@ const loadedFiles = new Set();
 let workerBusy = false;
 let pendingFloatChunks = [];
 let pendingSampleCount = 0;
-const MAX_PENDING_SAMPLES = 16000 * 3; // Cap backlog at 3s max
+let preserveAllAudio = false;
+const MAX_PENDING_SAMPLES = 16000 * 4; // Cap live backlog at 4s max
 
 function notifyAndroid(method, ...args) {
   if (window.AndroidBridge && typeof window.AndroidBridge[method] === "function") {
@@ -245,18 +256,20 @@ window.tinyAsrLoadModel = async function(fileName) {
   }
 };
 
-window.tinyAsrStartSession = function(fileName, langsCsv, startLang) {
+window.tinyAsrStartSession = function(fileName, langsCsv, startLang, beam, preserveAll) {
   if (!worker) {
     notifyAndroid("onEngineError", "Engine not initialized");
     return;
   }
   clearPendingAudio();
   workerBusy = false;
+  preserveAllAudio = Boolean(preserveAll);
   worker.postMessage({
     type: "start",
     file: fileName,
     langs: langsCsv || "",
-    start: startLang || ""
+    start: startLang || "",
+    beam: beam || 2
   });
 };
 
@@ -270,10 +283,12 @@ window.tinyAsrPushPcmBase64 = function(b64) {
   const floats = new Float32Array(view.length);
   for (let i = 0; i < view.length; i++) floats[i] = view[i] / 32768.0;
 
-  // Drop oldest chunks if backlog exceeds cap, keeping latest speech responsive
-  while (pendingSampleCount + floats.length > MAX_PENDING_SAMPLES && pendingFloatChunks.length > 0) {
-    const dropped = pendingFloatChunks.shift();
-    pendingSampleCount -= dropped.length;
+  // Drop oldest chunks only in live mode; preserve every sample for offline re-transcription
+  if (!preserveAllAudio) {
+    while (pendingSampleCount + floats.length > MAX_PENDING_SAMPLES && pendingFloatChunks.length > 0) {
+      const dropped = pendingFloatChunks.shift();
+      pendingSampleCount -= dropped.length;
+    }
   }
   pendingFloatChunks.push(floats);
   pendingSampleCount += floats.length;

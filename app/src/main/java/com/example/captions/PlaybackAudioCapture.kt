@@ -15,6 +15,8 @@ import android.os.Handler
 import android.os.Looper
 import android.os.Process
 import androidx.core.content.ContextCompat
+import com.example.asr.AudioPreprocessor
+import com.example.asr.HardwareAudioEffects
 import com.example.data.AudioCaptureSource
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -22,7 +24,6 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
-import kotlin.math.sqrt
 
 /**
  * Captures 16 kHz mono PCM16 frames from either Android 10+ AudioPlaybackCapture (internal app audio)
@@ -38,6 +39,11 @@ class PlaybackAudioCapture(private val context: Context) {
     private var audioRecord: AudioRecord? = null
     private var mediaProjection: MediaProjection? = null
     private var projectionCallback: MediaProjection.Callback? = null
+    private var hwEffects: HardwareAudioEffects? = null
+    private val preprocessor = AudioPreprocessor()
+
+    @Volatile
+    var preprocessingEnabled: Boolean = true
 
     @Volatile
     var activeSource: AudioCaptureSource = AudioCaptureSource.MIC
@@ -115,6 +121,7 @@ class PlaybackAudioCapture(private val context: Context) {
         }
 
         audioRecord = recorder
+        preprocessor.reset()
         activeSource = AudioCaptureSource.INTERNAL
         recorder.startRecording()
 
@@ -128,8 +135,8 @@ class PlaybackAudioCapture(private val context: Context) {
                 while (isActive && recorder.recordingState == AudioRecord.RECORDSTATE_RECORDING) {
                     val read = recorder.read(frame, 0, frame.size)
                     if (read > 0) {
-                        val rms = computeRms(frame, read)
-                        if (rms >= SILENCE_THRESHOLD) {
+                        val rawRms = AudioPreprocessor.computeRms(frame, read)
+                        if (rawRms >= SILENCE_THRESHOLD) {
                             everHeardInternalAudio = true
                             silentActiveFrames = 0
                         } else if (!everHeardInternalAudio && isExternalPlaybackActive()) {
@@ -139,7 +146,8 @@ class PlaybackAudioCapture(private val context: Context) {
                                 return@launch
                             }
                         }
-                        val normalized = (rms * 5.2f).coerceIn(0f, 1f)
+                        val processedRms = preprocessor.processInPlace(frame, read, enabled = preprocessingEnabled)
+                        val normalized = (processedRms * 5.0f).coerceIn(0f, 1f)
                         smoothedRms = smoothedRms * 0.55f + normalized * 0.45f
                         onAudioChunk(frame, read, smoothedRms)
                     }
@@ -191,6 +199,11 @@ class PlaybackAudioCapture(private val context: Context) {
         }
 
         audioRecord = recorder
+        preprocessor.reset()
+        hwEffects = AudioPreprocessor.attachHardwareEffects(
+            audioSessionId = recorder.audioSessionId,
+            enabled = preprocessingEnabled
+        )
         activeSource = AudioCaptureSource.MIC
         recorder.startRecording()
 
@@ -201,8 +214,8 @@ class PlaybackAudioCapture(private val context: Context) {
                 while (isActive && recorder.recordingState == AudioRecord.RECORDSTATE_RECORDING) {
                     val read = recorder.read(frame, 0, frame.size)
                     if (read > 0) {
-                        val rms = computeRms(frame, read)
-                        val normalized = (rms * 5.2f).coerceIn(0f, 1f)
+                        val rms = preprocessor.processInPlace(frame, read, enabled = preprocessingEnabled)
+                        val normalized = (rms * 5.0f).coerceIn(0f, 1f)
                         smoothedRms = smoothedRms * 0.55f + normalized * 0.45f
                         onAudioChunk(frame, read, smoothedRms)
                     }
@@ -219,6 +232,8 @@ class PlaybackAudioCapture(private val context: Context) {
     fun stop() {
         captureJob?.cancel()
         captureJob = null
+        hwEffects?.release()
+        hwEffects = null
         try {
             audioRecord?.stop()
         } catch (_: Exception) {
@@ -242,15 +257,6 @@ class PlaybackAudioCapture(private val context: Context) {
             }
             runCatching { proj.stop() }
         }
-    }
-
-    private fun computeRms(frame: ShortArray, count: Int): Float {
-        var sumSq = 0.0
-        for (i in 0 until count) {
-            val norm = frame[i] / 32768.0
-            sumSq += norm * norm
-        }
-        return sqrt(sumSq / count).toFloat()
     }
 
     companion object {

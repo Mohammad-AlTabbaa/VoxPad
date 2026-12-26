@@ -413,7 +413,11 @@ private fun VoxPadRootApp(
                         onDynamicColorChange = { viewModel.setDynamicColor(it) },
                         onAutoPromptOnPlaybackChange = { viewModel.setAutoPromptOnPlayback(it) },
                         onPreferInternalAudioChange = { viewModel.setPreferInternalAudio(it) },
-                        onAutoSaveHistoryChange = { viewModel.setAutoSaveHistory(it) }
+                        onAutoSaveHistoryChange = { viewModel.setAutoSaveHistory(it) },
+                        onDecodingBeamWidthChange = { viewModel.setDecodingBeamWidth(it) },
+                        onAudioPreprocessingChange = { viewModel.setAudioPreprocessingEnabled(it) },
+                        onCustomCorrectionsChange = { viewModel.setCustomCorrectionsText(it) },
+                        onOpenModels = { currentTab = VoxPadTab.Models }
                     )
                 }
             }

@@ -91,6 +91,39 @@ internal object TranscriptDeduplicator {
         }
         return incoming
     }
+
+    /**
+     * Applies user-defined dictionary replacements formatted one per line as
+     * `wrong = right` or `wrong -> right`, preserving surrounding punctuation
+     * and supporting Unicode scripts (Arabic, Cyrillic, Latin, etc.).
+     */
+    fun applyCustomCorrections(text: String, rulesText: String): String {
+        if (text.isEmpty() || rulesText.isBlank()) return text
+        val rules = rulesText
+            .lineSequence()
+            .map { it.trim() }
+            .filter { it.isNotEmpty() && !it.startsWith("#") }
+            .mapNotNull { line ->
+                val sepIdx = when {
+                    line.contains('=') -> line.indexOf('=') to 1
+                    line.contains("->") -> line.indexOf("->") to 2
+                    else -> null
+                } ?: return@mapNotNull null
+                val wrong = line.substring(0, sepIdx.first).trim()
+                val right = line.substring(sepIdx.first + sepIdx.second).trim()
+                if (wrong.isEmpty()) null else wrong to right
+            }
+            .sortedByDescending { it.first.length }
+            .toList()
+
+        if (rules.isEmpty()) return text
+        var result = text
+        for ((wrong, right) in rules) {
+            val pattern = "(?<![\\p{L}\\p{N}_])${Regex.escape(wrong)}(?![\\p{L}\\p{N}_])"
+            result = Regex(pattern, RegexOption.IGNORE_CASE).replace(result) { right }
+        }
+        return result
+    }
 }
 
 class DictationCoordinator(
@@ -120,6 +153,8 @@ class DictationCoordinator(
     private var currentOwnerId: String? = null
     private var autoPunctuation = true
     private var autoCapitalize = true
+    private var customCorrectionsText = ""
+    private var decodingBeamWidth = 2
 
     // Tracks committed text in the active WASM segment so Replace never duplicates sentences
     private var segmentCommittedText = StringBuilder()
@@ -134,6 +169,10 @@ class DictationCoordinator(
             ) { packs, states, prefs ->
                 autoPunctuation = prefs.autoPunctuation
                 autoCapitalize = prefs.autoCapitalize
+                customCorrectionsText = prefs.customCorrectionsText
+                decodingBeamWidth = prefs.decodingBeamWidth
+                audioCapture.preprocessingEnabled = prefs.audioPreprocessingEnabled
+                engine.defaultBeamWidth = prefs.decodingBeamWidth
 
                 val chosen = packs.firstOrNull { it.id == prefs.activeModelId }
                     ?.takeIf { states[it.id] is ModelInstallState.Downloaded }
@@ -164,11 +203,14 @@ class DictationCoordinator(
             engine.events.collect { event ->
                 when (event) {
                     is TinyAsrEngineEvent.Partial -> {
-                        val combined = TranscriptDeduplicator.formatWords(
-                            words = event.openWords + event.tailWords,
-                            needsLeadingSpace = hasAnyCommittedText,
-                            autoPunctuation = autoPunctuation,
-                            autoCapitalize = autoCapitalize
+                        val combined = TranscriptDeduplicator.applyCustomCorrections(
+                            TranscriptDeduplicator.formatWords(
+                                words = event.openWords + event.tailWords,
+                                needsLeadingSpace = hasAnyCommittedText,
+                                autoPunctuation = autoPunctuation,
+                                autoCapitalize = autoCapitalize
+                            ),
+                            customCorrectionsText
                         )
                         val cur = _status.value
                         if (cur is DictationStatus.Listening) {
@@ -178,11 +220,14 @@ class DictationCoordinator(
                     }
 
                     is TinyAsrEngineEvent.Commit -> {
-                        val rawText = TranscriptDeduplicator.formatWords(
-                            words = event.words,
-                            needsLeadingSpace = hasAnyCommittedText,
-                            autoPunctuation = autoPunctuation,
-                            autoCapitalize = autoCapitalize
+                        val rawText = TranscriptDeduplicator.applyCustomCorrections(
+                            TranscriptDeduplicator.formatWords(
+                                words = event.words,
+                                needsLeadingSpace = hasAnyCommittedText,
+                                autoPunctuation = autoPunctuation,
+                                autoCapitalize = autoCapitalize
+                            ),
+                            customCorrectionsText
                         )
                         val text = TranscriptDeduplicator.filterDuplicateCommit(
                             alreadyCommitted = segmentCommittedText.toString(),
@@ -207,11 +252,14 @@ class DictationCoordinator(
                     is TinyAsrEngineEvent.Replace -> {
                         // Replace carries the full-context re-decode of the current WASM segment
                         val hadPriorBeforeSegment = hasAnyCommittedText && segmentCommittedText.isEmpty()
-                        val fullSegmentText = TranscriptDeduplicator.formatWords(
-                            words = event.words,
-                            needsLeadingSpace = hadPriorBeforeSegment,
-                            autoPunctuation = autoPunctuation,
-                            autoCapitalize = autoCapitalize
+                        val fullSegmentText = TranscriptDeduplicator.applyCustomCorrections(
+                            TranscriptDeduplicator.formatWords(
+                                words = event.words,
+                                needsLeadingSpace = hadPriorBeforeSegment,
+                                autoPunctuation = autoPunctuation,
+                                autoCapitalize = autoCapitalize
+                            ),
+                            customCorrectionsText
                         )
                         val previousText = segmentCommittedText.toString()
                         if (fullSegmentText != previousText) {
@@ -315,7 +363,13 @@ class DictationCoordinator(
                 }
             }.joinToString(",")
 
-            engine.startSession(pack.fileName, langsList, variant.code)
+            engine.startSession(
+                fileName = pack.fileName,
+                langsCsv = langsList,
+                startLang = variant.code,
+                beamWidth = decodingBeamWidth,
+                preserveAllAudio = false
+            )
             _status.value = DictationStatus.Listening(amplitude = 0f, partialText = "")
             audioCapture.start(
                 onAudioChunk = { samples, count ->

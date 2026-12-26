@@ -6,6 +6,7 @@ import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.floatPreferencesKey
+import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import kotlinx.coroutines.flow.Flow
@@ -30,6 +31,9 @@ data class UserPreferences(
     val autoPromptOnPlayback: Boolean = true,
     val preferInternalAudio: Boolean = true,
     val autoSaveHistory: Boolean = true,
+    val decodingBeamWidth: Int = 2,
+    val audioPreprocessingEnabled: Boolean = true,
+    val customCorrectionsText: String = "",
     val customModelsJson: String = "[]"
 )
 
@@ -52,6 +56,9 @@ class SettingsPreferences(private val context: Context) {
         val AUTO_PROMPT_ON_PLAYBACK = booleanPreferencesKey("auto_prompt_on_playback")
         val PREFER_INTERNAL_AUDIO = booleanPreferencesKey("prefer_internal_audio")
         val AUTO_SAVE_HISTORY = booleanPreferencesKey("auto_save_history")
+        val DECODING_BEAM_WIDTH = intPreferencesKey("decoding_beam_width")
+        val AUDIO_PREPROCESSING = booleanPreferencesKey("audio_preprocessing_enabled")
+        val CUSTOM_CORRECTIONS = stringPreferencesKey("custom_corrections_text")
         val CUSTOM_MODELS_JSON = stringPreferencesKey("custom_models_json")
     }
 
@@ -73,6 +80,9 @@ class SettingsPreferences(private val context: Context) {
             autoPromptOnPlayback = prefs[Keys.AUTO_PROMPT_ON_PLAYBACK] ?: true,
             preferInternalAudio = prefs[Keys.PREFER_INTERNAL_AUDIO] ?: true,
             autoSaveHistory = prefs[Keys.AUTO_SAVE_HISTORY] ?: true,
+            decodingBeamWidth = (prefs[Keys.DECODING_BEAM_WIDTH] ?: 2).let { if (it in setOf(1, 2, 4)) it else 2 },
+            audioPreprocessingEnabled = prefs[Keys.AUDIO_PREPROCESSING] ?: true,
+            customCorrectionsText = prefs[Keys.CUSTOM_CORRECTIONS] ?: "",
             customModelsJson = prefs[Keys.CUSTOM_MODELS_JSON] ?: "[]"
         )
     }
@@ -138,6 +148,23 @@ class SettingsPreferences(private val context: Context) {
 
     suspend fun setAutoSaveHistory(enabled: Boolean) {
         context.dataStore.edit { it[Keys.AUTO_SAVE_HISTORY] = enabled }
+    }
+
+    suspend fun setDecodingBeamWidth(beamWidth: Int) {
+        val safe = when {
+            beamWidth <= 1 -> 1
+            beamWidth >= 4 -> 4
+            else -> 2
+        }
+        context.dataStore.edit { it[Keys.DECODING_BEAM_WIDTH] = safe }
+    }
+
+    suspend fun setAudioPreprocessingEnabled(enabled: Boolean) {
+        context.dataStore.edit { it[Keys.AUDIO_PREPROCESSING] = enabled }
+    }
+
+    suspend fun setCustomCorrectionsText(text: String) {
+        context.dataStore.edit { it[Keys.CUSTOM_CORRECTIONS] = text }
     }
 
     suspend fun setCustomModelsJson(json: String) {

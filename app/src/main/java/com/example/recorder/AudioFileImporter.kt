@@ -8,6 +8,7 @@ import android.media.MediaFormat
 import android.net.Uri
 import android.os.Build
 import android.provider.OpenableColumns
+import com.example.asr.AudioPreprocessor
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.withContext
@@ -162,7 +163,12 @@ object AudioFileImporter {
                             outBuf.limit(bufferInfo.offset + bufferInfo.size)
                             outBuf.order(ByteOrder.LITTLE_ENDIAN)
 
-                            val mono = decodeToMonoFloats(outBuf, bufferInfo.size, channels, pcmEncoding)
+                            val rawMono = decodeToMonoFloats(outBuf, bufferInfo.size, channels, pcmEncoding)
+                            val mono = AudioPreprocessor.applyAntiAliasLowPass(
+                                rawMono,
+                                sourceRate = sampleRate,
+                                targetRate = WavStreamWriter.SAMPLE_RATE
+                            )
                             if (mono.isNotEmpty()) {
                                 val step = sampleRate.toDouble() / WavStreamWriter.SAMPLE_RATE.toDouble()
                                 var pos = resamplePhase

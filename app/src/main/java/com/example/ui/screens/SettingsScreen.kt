@@ -17,6 +17,8 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.AutoAwesome
+import androidx.compose.material.icons.rounded.FolderOpen
 import androidx.compose.material.icons.rounded.SwapHoriz
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
@@ -26,14 +28,17 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Slider
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import kotlinx.coroutines.delay
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
@@ -64,6 +69,10 @@ fun SettingsScreen(
     onAutoPromptOnPlaybackChange: (Boolean) -> Unit,
     onPreferInternalAudioChange: (Boolean) -> Unit,
     onAutoSaveHistoryChange: (Boolean) -> Unit,
+    onDecodingBeamWidthChange: (Int) -> Unit,
+    onAudioPreprocessingChange: (Boolean) -> Unit,
+    onCustomCorrectionsChange: (String) -> Unit,
+    onOpenModels: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     val downloadedModels = installStates.values.filterIsInstance<ModelInstallState.Downloaded>()
@@ -98,6 +107,17 @@ fun SettingsScreen(
                 Text(
                     text = "Keyboard Preferences",
                     style = MaterialTheme.typography.headlineMedium
+                )
+            }
+
+            // Transcription Accuracy, Preprocessing, Bigger/Custom Models & Dictionary Card
+            item {
+                AccuracyAndQualityCard(
+                    preferences = preferences,
+                    onDecodingBeamWidthChange = onDecodingBeamWidthChange,
+                    onAudioPreprocessingChange = onAudioPreprocessingChange,
+                    onCustomCorrectionsChange = onCustomCorrectionsChange,
+                    onOpenModels = onOpenModels
                 )
             }
 
@@ -371,6 +391,179 @@ fun SettingsScreen(
             }
 
             item { Spacer(modifier = Modifier.height(12.dp)) }
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun AccuracyAndQualityCard(
+    preferences: UserPreferences,
+    onDecodingBeamWidthChange: (Int) -> Unit,
+    onAudioPreprocessingChange: (Boolean) -> Unit,
+    onCustomCorrectionsChange: (String) -> Unit,
+    onOpenModels: () -> Unit
+) {
+    var draftCorrections by remember { mutableStateOf(preferences.customCorrectionsText) }
+    var initializedFromPrefs by remember { mutableStateOf(false) }
+
+    LaunchedEffect(preferences.customCorrectionsText) {
+        if (!initializedFromPrefs) {
+            draftCorrections = preferences.customCorrectionsText
+            initializedFromPrefs = true
+        }
+    }
+
+    LaunchedEffect(draftCorrections) {
+        if (initializedFromPrefs && draftCorrections != preferences.customCorrectionsText) {
+            delay(450L)
+            onCustomCorrectionsChange(draftCorrections)
+        }
+    }
+
+    val isDirty = draftCorrections != preferences.customCorrectionsText
+
+    ElevatedCard(
+        shape = RoundedCornerShape(20.dp),
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.AutoAwesome,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.primary
+                )
+                Text(
+                    text = "Transcription Accuracy & Quality",
+                    style = MaterialTheme.typography.titleMedium
+                )
+            }
+
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Text(
+                    text = "Decoding Quality (Beam Search)",
+                    style = MaterialTheme.typography.labelLarge
+                )
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    val beamOptions = listOf(
+                        Triple(1, "Fast • Beam 1", "beam_1"),
+                        Triple(2, "Balanced • Beam 2", "beam_2"),
+                        Triple(4, "Accurate • Beam 4", "beam_4")
+                    )
+                    beamOptions.forEach { (width, label, tag) ->
+                        FilterChip(
+                            selected = preferences.decodingBeamWidth == width,
+                            onClick = { onDecodingBeamWidthChange(width) },
+                            label = { Text(label) },
+                            modifier = Modifier.testTag("pref_$tag")
+                        )
+                    }
+                }
+                Text(
+                    text = "Higher beam width explores more word candidates for better accuracy. Recorder re-transcription always uses Beam 4 with zero dropped chunks.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+
+            HorizontalDivider()
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(
+                    modifier = Modifier.weight(1f),
+                    verticalArrangement = Arrangement.spacedBy(2.dp)
+                ) {
+                    Text(
+                        text = "Audio Preprocessing",
+                        style = MaterialTheme.typography.titleMedium
+                    )
+                    Text(
+                        text = "Applies an 85 Hz rumble filter, soft noise attenuator, auto gain control, and hardware noise suppression.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+                Switch(
+                    checked = preferences.audioPreprocessingEnabled,
+                    onCheckedChange = onAudioPreprocessingChange,
+                    modifier = Modifier.testTag("pref_audio_preprocessing")
+                )
+            }
+
+            HorizontalDivider()
+
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Text(
+                    text = "Larger / Custom Models (.tzf)",
+                    style = MaterialTheme.typography.labelLarge
+                )
+                Text(
+                    text = "Official TinyASR packs are ~37–50 MB INT4 models (no larger official pack is published). Use Beam 4 above for maximum accuracy, or load a larger custom or fine-tuned .tzf file in Models.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                OutlinedButton(
+                    onClick = onOpenModels,
+                    modifier = Modifier.testTag("open_models_for_custom_tzf")
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.FolderOpen,
+                        contentDescription = null,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Spacer(modifier = Modifier.size(8.dp))
+                    Text("Open Models (Import / Custom URL)")
+                }
+            }
+
+            HorizontalDivider()
+
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = "Custom Corrections Dictionary",
+                        style = MaterialTheme.typography.labelLarge
+                    )
+                    Text(
+                        text = if (isDirty) "Saving…" else "Auto-saved",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = if (isDirty) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+                OutlinedTextField(
+                    value = draftCorrections,
+                    onValueChange = { draftCorrections = it },
+                    placeholder = { Text("vox pad = VoxPad\ngemni = Gemini") },
+                    supportingText = {
+                        Text("One rule per line: wrong = right (or wrong -> right). Applied to dictation, captions, and recordings.")
+                    },
+                    minLines = 3,
+                    maxLines = 6,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("pref_custom_corrections")
+                )
+            }
         }
     }
 }

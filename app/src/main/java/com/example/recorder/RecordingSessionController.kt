@@ -99,6 +99,8 @@ class RecordingSessionController(
 
     private var autoPunctuation = true
     private var autoCapitalize = true
+    private var customCorrectionsText = ""
+    private var decodingBeamWidth = 2
     private var segmentBaseOffsetMs = 0L
     private var segmentCommittedBuilder = StringBuilder()
     private val collectedPeaks = ArrayList<Float>(128)
@@ -164,6 +166,10 @@ class RecordingSessionController(
             val prefs = preferences.preferencesFlow.first()
             autoPunctuation = prefs.autoPunctuation
             autoCapitalize = prefs.autoCapitalize
+            customCorrectionsText = prefs.customCorrectionsText
+            decodingBeamWidth = prefs.decodingBeamWidth
+            audioCapture.preprocessingEnabled = prefs.audioPreprocessingEnabled
+            engine.defaultBeamWidth = prefs.decodingBeamWidth
 
             val resolved = resolveSelectedPackAndVariant(prefs.activeModelId, prefs.activeLangCode)
             currentPack = resolved?.first
@@ -519,6 +525,9 @@ class RecordingSessionController(
             val prefs = preferences.preferencesFlow.first()
             autoPunctuation = prefs.autoPunctuation
             autoCapitalize = prefs.autoCapitalize
+            customCorrectionsText = prefs.customCorrectionsText
+            decodingBeamWidth = prefs.decodingBeamWidth
+            audioCapture.preprocessingEnabled = prefs.audioPreprocessingEnabled
 
             _state.update {
                 it.copy(
@@ -559,11 +568,14 @@ class RecordingSessionController(
                     when (event) {
                         is TinyAsrEngineEvent.Commit -> {
                             val needsSpace = localCommitted.isNotEmpty() && !localCommitted.endsWith(" ")
-                            val formatted = TranscriptDeduplicator.formatWords(
-                                words = event.words,
-                                needsLeadingSpace = needsSpace,
-                                autoPunctuation = autoPunctuation,
-                                autoCapitalize = autoCapitalize
+                            val formatted = TranscriptDeduplicator.applyCustomCorrections(
+                                TranscriptDeduplicator.formatWords(
+                                    words = event.words,
+                                    needsLeadingSpace = needsSpace,
+                                    autoPunctuation = autoPunctuation,
+                                    autoCapitalize = autoCapitalize
+                                ),
+                                customCorrectionsText
                             )
                             val deduped = TranscriptDeduplicator.filterDuplicateCommit(
                                 localCommitted.toString(),
@@ -599,7 +611,14 @@ class RecordingSessionController(
             }
 
             val langsCsv = pack.variants.joinToString(",") { it.code }
-            engine.startSession(fileName, langsCsv, variant.code)
+            // Offline re-transcription always uses highest accuracy (beam 4) with zero dropped chunks
+            engine.startSession(
+                fileName = fileName,
+                langsCsv = langsCsv,
+                startLang = variant.code,
+                beamWidth = 4,
+                preserveAllAudio = true
+            )
             delay(180L)
 
             withContext(Dispatchers.IO) {
@@ -688,7 +707,13 @@ class RecordingSessionController(
         val variant = currentVariant ?: return
         val fileName = downloadedFileNameFor(pack) ?: return
         val langsCsv = pack.variants.joinToString(",") { it.code }
-        engine.startSession(fileName, langsCsv, variant.code)
+        engine.startSession(
+            fileName = fileName,
+            langsCsv = langsCsv,
+            startLang = variant.code,
+            beamWidth = decodingBeamWidth,
+            preserveAllAudio = false
+        )
     }
 
     private fun downloadedFileNameFor(pack: TinyAsrModelPack): String? {
@@ -708,11 +733,14 @@ class RecordingSessionController(
                     is TinyAsrEngineEvent.Commit -> {
                         val needsSpace = segmentCommittedBuilder.isNotEmpty() &&
                             !segmentCommittedBuilder.endsWith(" ")
-                        val formatted = TranscriptDeduplicator.formatWords(
-                            words = event.words,
-                            needsLeadingSpace = needsSpace,
-                            autoPunctuation = autoPunctuation,
-                            autoCapitalize = autoCapitalize
+                        val formatted = TranscriptDeduplicator.applyCustomCorrections(
+                            TranscriptDeduplicator.formatWords(
+                                words = event.words,
+                                needsLeadingSpace = needsSpace,
+                                autoPunctuation = autoPunctuation,
+                                autoCapitalize = autoCapitalize
+                            ),
+                            customCorrectionsText
                         )
                         val deduped = TranscriptDeduplicator.filterDuplicateCommit(
                             segmentCommittedBuilder.toString(),
@@ -741,11 +769,14 @@ class RecordingSessionController(
                     }
                     is TinyAsrEngineEvent.Partial -> {
                         val words = event.openWords + event.tailWords
-                        val text = TranscriptDeduplicator.formatWords(
-                            words = words,
-                            needsLeadingSpace = false,
-                            autoPunctuation = autoPunctuation,
-                            autoCapitalize = false
+                        val text = TranscriptDeduplicator.applyCustomCorrections(
+                            TranscriptDeduplicator.formatWords(
+                                words = words,
+                                needsLeadingSpace = false,
+                                autoPunctuation = autoPunctuation,
+                                autoCapitalize = false
+                            ),
+                            customCorrectionsText
                         ).trim()
                         _state.update { it.copy(livePartialText = text) }
                     }

@@ -24,6 +24,11 @@ class AudioCaptureController(private val context: Context) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var recordJob: Job? = null
     private var audioRecord: AudioRecord? = null
+    private var hwEffects: HardwareAudioEffects? = null
+    private val preprocessor = AudioPreprocessor()
+
+    @Volatile
+    var preprocessingEnabled: Boolean = true
 
     private val _amplitude = MutableStateFlow(0f)
     val amplitude: StateFlow<Float> = _amplitude.asStateFlow()
@@ -73,6 +78,11 @@ class AudioCaptureController(private val context: Context) {
         }
 
         audioRecord = recorder
+        preprocessor.reset()
+        hwEffects = AudioPreprocessor.attachHardwareEffects(
+            audioSessionId = recorder.audioSessionId,
+            enabled = preprocessingEnabled
+        )
         recorder.startRecording()
         _isCapturing.value = true
 
@@ -84,13 +94,8 @@ class AudioCaptureController(private val context: Context) {
                 while (isActive && recorder.recordingState == AudioRecord.RECORDSTATE_RECORDING) {
                     val read = recorder.read(frame, 0, frame.size)
                     if (read > 0) {
-                        var sumSq = 0.0
-                        for (i in 0 until read) {
-                            val norm = frame[i] / 32768.0
-                            sumSq += norm * norm
-                        }
-                        val rms = sqrt(sumSq / read).toFloat()
-                        val normalized = (rms * 5.2f).coerceIn(0f, 1f)
+                        val rms = preprocessor.processInPlace(frame, read, enabled = preprocessingEnabled)
+                        val normalized = (rms * 5.0f).coerceIn(0f, 1f)
                         smoothedRms = smoothedRms * 0.55f + normalized * 0.45f
                         _amplitude.value = smoothedRms
                         onAudioChunk(frame, read)
@@ -108,6 +113,8 @@ class AudioCaptureController(private val context: Context) {
     fun stop() {
         recordJob?.cancel()
         recordJob = null
+        hwEffects?.release()
+        hwEffects = null
         try {
             audioRecord?.stop()
         } catch (_: Exception) {

@@ -74,6 +74,12 @@ class TinyAsrWasmEngine(
     private val pcmQueue = ArrayDeque<ShortArray>()
     private var flushScheduled = false
 
+    @Volatile
+    var defaultBeamWidth: Int = 2
+
+    @Volatile
+    private var preserveAllAudioMode: Boolean = false
+
     fun warmUp() {
         mainHandler.post { initWebView() }
     }
@@ -187,7 +193,15 @@ class TinyAsrWasmEngine(
         }
     }
 
-    fun startSession(fileName: String, langsCsv: String, startLang: String) {
+    fun startSession(
+        fileName: String,
+        langsCsv: String,
+        startLang: String,
+        beamWidth: Int = defaultBeamWidth,
+        preserveAllAudio: Boolean = false
+    ) {
+        preserveAllAudioMode = preserveAllAudio
+        val safeBeam = beamWidth.coerceIn(1, 4)
         synchronized(pcmLock) {
             pcmQueue.clear()
             flushScheduled = false
@@ -196,7 +210,7 @@ class TinyAsrWasmEngine(
             val f = quoteJs(fileName)
             val l = quoteJs(langsCsv)
             val s = quoteJs(startLang)
-            webView?.evaluateJavascript("window.tinyAsrStartSession($f, $l, $s);", null)
+            webView?.evaluateJavascript("window.tinyAsrStartSession($f, $l, $s, $safeBeam, $preserveAllAudio);", null)
         }
     }
 
@@ -205,8 +219,10 @@ class TinyAsrWasmEngine(
         val copy = samples.copyOf(count)
         var shouldPost = false
         synchronized(pcmLock) {
-            while (pcmQueue.size >= 16) {
-                pcmQueue.removeFirst()
+            if (!preserveAllAudioMode) {
+                while (pcmQueue.size >= 24) {
+                    pcmQueue.removeFirst()
+                }
             }
             pcmQueue.addLast(copy)
             if (!flushScheduled) {

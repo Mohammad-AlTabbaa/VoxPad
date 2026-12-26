@@ -2,6 +2,7 @@ package com.example
 
 import android.content.Context
 import androidx.test.core.app.ApplicationProvider
+import com.example.asr.AudioPreprocessor
 import com.example.asr.TinyAsrWord
 import com.example.asr.TranscriptDeduplicator
 import com.example.captions.DialectAutoDetector
@@ -104,6 +105,9 @@ class ExampleRobolectricTest {
     assertTrue(prefs.autoPromptOnPlayback)
     assertTrue(prefs.preferInternalAudio)
     assertTrue(prefs.autoSaveHistory)
+    assertEquals(2, prefs.decodingBeamWidth)
+    assertTrue(prefs.audioPreprocessingEnabled)
+    assertEquals("", prefs.customCorrectionsText)
   }
 
   @Test
@@ -422,5 +426,73 @@ class ExampleRobolectricTest {
     } finally {
       tmpFile.delete()
     }
+  }
+
+  @Test
+  fun `audio preprocessor removes dc offset, boosts quiet speech, limits peaks, and honors bypass`() {
+    val bypass = ShortArray(400) { 1000 }
+    val bypassCopy = bypass.copyOf()
+    val processor = AudioPreprocessor()
+    processor.processInPlace(bypass, bypass.size, enabled = false)
+    assertTrue(bypass.contentEquals(bypassCopy))
+
+    // DC offset should be removed by the high-pass filter across consecutive frames
+    val dc = ShortArray(1600) { 4000 }
+    processor.reset()
+    processor.processInPlace(dc, dc.size, enabled = true)
+    assertTrue(kotlin.math.abs(dc.last().toInt()) < kotlin.math.abs(dc.first().toInt()))
+
+    // Quiet sine speech should be boosted toward target RMS without clipping
+    processor.reset()
+    val quiet = ShortArray(1600) { i ->
+      (kotlin.math.sin(2.0 * Math.PI * 300.0 * i / 16_000.0) * 600.0).toInt().toShort()
+    }
+    val rawRms = AudioPreprocessor.computeRms(quiet, quiet.size)
+    val postRms = processor.processInPlace(quiet, quiet.size, enabled = true)
+    assertTrue("Expected AGC to boost quiet RMS ($rawRms -> $postRms)", postRms > rawRms)
+
+    // Very loud impulse should be soft-limited below full saturation
+    val loud = ShortArray(1600) { i -> if (i % 2 == 0) 32_000 else -32_000 }
+    processor.reset()
+    processor.processInPlace(loud, loud.size, enabled = true)
+    val maxSample = loud.maxOf { kotlin.math.abs(it.toInt()) }
+    assertTrue("Expected soft limiter to stay below 32767, got $maxSample", maxSample <= 32_650)
+  }
+
+  @Test
+  fun `anti-alias low pass attenuates high-frequency alternation before downsampling`() {
+    val alternating = FloatArray(128) { i -> if (i % 2 == 0) 0.8f else -0.8f }
+    val filtered = AudioPreprocessor.applyAntiAliasLowPass(alternating, sourceRate = 48_000, targetRate = 16_000)
+    val origPeak = alternating.maxOf { kotlin.math.abs(it) }
+    val filteredInnerPeak = filtered.slice(4 until filtered.size - 4).maxOf { kotlin.math.abs(it) }
+    assertTrue("Expected high-freq peak $filteredInnerPeak < $origPeak", filteredInnerPeak < origPeak * 0.5f)
+
+    // No-op when sourceRate is already near targetRate
+    val passthrough = AudioPreprocessor.applyAntiAliasLowPass(alternating, sourceRate = 16_000, targetRate = 16_000)
+    assertTrue(passthrough === alternating)
+  }
+
+  @Test
+  fun `custom corrections dictionary handles equals, arrow, unicode, case-insensitivity, and punctuation`() {
+    val rules = """
+      # Comment line should be ignored
+      vox pad = VoxPad
+      open ai -> OpenAI
+      invalid line without separator
+      مرحبا بك = أهلاً بك
+    """.trimIndent()
+
+    val corrected = TranscriptDeduplicator.applyCustomCorrections(
+      text = "Welcome to vox pad, built with OPEN AI! مرحبا بك.",
+      rulesText = rules
+    )
+    assertEquals("Welcome to VoxPad, built with OpenAI! أهلاً بك.", corrected)
+
+    // Should not corrupt substrings inside larger words
+    val safeBoundary = TranscriptDeduplicator.applyCustomCorrections(
+      text = "cat category scatter",
+      rulesText = "cat = dog"
+    )
+    assertEquals("dog category scatter", safeBoundary)
   }
 }

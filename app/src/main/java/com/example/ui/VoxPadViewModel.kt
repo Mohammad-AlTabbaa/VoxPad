@@ -422,6 +422,18 @@ class VoxPadViewModel(application: Application) : AndroidViewModel(application) 
         viewModelScope.launch { preferences.setDynamicColor(enabled) }
     }
 
+    fun setDecodingBeamWidth(beamWidth: Int) {
+        viewModelScope.launch { preferences.setDecodingBeamWidth(beamWidth) }
+    }
+
+    fun setAudioPreprocessingEnabled(enabled: Boolean) {
+        viewModelScope.launch { preferences.setAudioPreprocessingEnabled(enabled) }
+    }
+
+    fun setCustomCorrectionsText(text: String) {
+        viewModelScope.launch { preferences.setCustomCorrectionsText(text) }
+    }
+
     fun clearError() {
         coordinator.clearError()
     }

@@ -54,6 +54,9 @@ class CaptionSessionController(
 
     private var sessionActive = false
     private var isProbingCrossPack = false
+    private var probeHeardSpeech = false
+    private val probePreRoll = ArrayDeque<ShortArray>()
+    private var probePreRollSamples = 0
     private var probeTranscriptBuffer = StringBuilder()
     private val probeAudioBuffer = ArrayDeque<ShortArray>()
     private var probeSampleCount = 0
@@ -66,6 +69,8 @@ class CaptionSessionController(
     private var autoPunctuation = true
     private var autoCapitalize = true
     private var autoSaveHistory = true
+    private var customCorrectionsText = ""
+    private var decodingBeamWidth = 2
 
     private var segmentCommittedText = StringBuilder()
     private var groupHasCommittedText = false
@@ -164,6 +169,10 @@ class CaptionSessionController(
             autoPunctuation = prefs.autoPunctuation
             autoCapitalize = prefs.autoCapitalize
             autoSaveHistory = prefs.autoSaveHistory
+            customCorrectionsText = prefs.customCorrectionsText
+            decodingBeamWidth = prefs.decodingBeamWidth
+            audioCapture.preprocessingEnabled = prefs.audioPreprocessingEnabled
+            engine.defaultBeamWidth = prefs.decodingBeamWidth
 
             val (resolvedA, resolvedB) = DialectAutoDetector.resolveLanguagePair(
                 allPacks = repository.allPacks.value,
@@ -237,8 +246,13 @@ class CaptionSessionController(
             subscribeToEngineEvents()
 
             if (shouldProbeCrossPack) {
-                probeAudioBuffer.clear()
-                probeSampleCount = 0
+                synchronized(probeAudioBuffer) {
+                    probeAudioBuffer.clear()
+                    probeSampleCount = 0
+                    probePreRoll.clear()
+                    probePreRollSamples = 0
+                    probeHeardSpeech = false
+                }
                 isProbingCrossPack = true
                 _state.update {
                     it.copy(
@@ -341,7 +355,13 @@ class CaptionSessionController(
                 }
                 return@launch
             }
-            engine.startSession(newActive.pack.fileName, newActive.variant.code, newActive.variant.code)
+            engine.startSession(
+                fileName = newActive.pack.fileName,
+                langsCsv = newActive.variant.code,
+                startLang = newActive.variant.code,
+                beamWidth = decodingBeamWidth,
+                preserveAllAudio = false
+            )
             _state.update {
                 it.copy(
                     isLoadingModel = false,
@@ -367,6 +387,13 @@ class CaptionSessionController(
 
         sessionActive = false
         isProbingCrossPack = false
+        synchronized(probeAudioBuffer) {
+            probeAudioBuffer.clear()
+            probeSampleCount = 0
+            probePreRoll.clear()
+            probePreRollSamples = 0
+            probeHeardSpeech = false
+        }
         probeJob?.cancel()
         probeJob = null
         timerJob?.cancel()
@@ -463,7 +490,13 @@ class CaptionSessionController(
         } else {
             primary.variant.code
         }
-        engine.startSession(primary.pack.fileName, langsCsv, startLang)
+        engine.startSession(
+            fileName = primary.pack.fileName,
+            langsCsv = langsCsv,
+            startLang = startLang,
+            beamWidth = decodingBeamWidth,
+            preserveAllAudio = false
+        )
     }
 
     private fun handlePcmChunk(samples: ShortArray, count: Int, amplitude: Float) {
@@ -472,6 +505,25 @@ class CaptionSessionController(
         if (isProbingCrossPack) {
             synchronized(probeAudioBuffer) {
                 val copy = samples.copyOf(count)
+                if (!probeHeardSpeech) {
+                    if (amplitude >= PROBE_SPEECH_RMS_THRESHOLD) {
+                        probeHeardSpeech = true
+                        while (probePreRoll.isNotEmpty()) {
+                            val pre = probePreRoll.removeFirst()
+                            probeAudioBuffer.addLast(pre)
+                            probeSampleCount += pre.size
+                        }
+                        probePreRollSamples = 0
+                    } else {
+                        probePreRoll.addLast(copy)
+                        probePreRollSamples += copy.size
+                        while (probePreRollSamples > PROBE_PREROLL_SAMPLES && probePreRoll.isNotEmpty()) {
+                            val dropped = probePreRoll.removeFirst()
+                            probePreRollSamples -= dropped.size
+                        }
+                        return
+                    }
+                }
                 probeAudioBuffer.addLast(copy)
                 probeSampleCount += count
                 if (probeSampleCount >= CROSS_PACK_PROBE_SAMPLES && probeJob?.isActive != true) {
@@ -517,12 +569,21 @@ class CaptionSessionController(
         }
 
         engine.ensureModelLoaded(winner.pack.fileName)
-        engine.startSession(winner.pack.fileName, winner.variant.code, winner.variant.code)
+        engine.startSession(
+            fileName = winner.pack.fileName,
+            langsCsv = winner.variant.code,
+            startLang = winner.variant.code,
+            beamWidth = decodingBeamWidth,
+            preserveAllAudio = false
+        )
         val bufferedReplay: List<ShortArray>
         synchronized(probeAudioBuffer) {
             bufferedReplay = probeAudioBuffer.toList()
             probeAudioBuffer.clear()
             probeSampleCount = 0
+            probePreRoll.clear()
+            probePreRollSamples = 0
+            probeHeardSpeech = false
             isProbingCrossPack = false
         }
         for (chunk in bufferedReplay) {
@@ -535,7 +596,13 @@ class CaptionSessionController(
         chunks: List<ShortArray>
     ): String {
         probeTranscriptBuffer = StringBuilder()
-        engine.startSession(dialect.pack.fileName, dialect.variant.code, dialect.variant.code)
+        engine.startSession(
+            fileName = dialect.pack.fileName,
+            langsCsv = dialect.variant.code,
+            startLang = dialect.variant.code,
+            beamWidth = decodingBeamWidth,
+            preserveAllAudio = false
+        )
         for (chunk in chunks) {
             engine.pushPcm16(chunk, chunk.size)
         }
@@ -673,11 +740,14 @@ class CaptionSessionController(
                         val curLast = _state.value.speechGroups.lastOrNull()
                         val target = ensureActiveGroup(now)
                         val isReplacing = curLast != null && curLast.id == target.id
-                        val combined = TranscriptDeduplicator.formatWords(
-                            words = event.openWords + event.tailWords,
-                            needsLeadingSpace = if (isReplacing) groupHasCommittedText else false,
-                            autoPunctuation = autoPunctuation,
-                            autoCapitalize = autoCapitalize
+                        val combined = TranscriptDeduplicator.applyCustomCorrections(
+                            TranscriptDeduplicator.formatWords(
+                                words = event.openWords + event.tailWords,
+                                needsLeadingSpace = if (isReplacing) groupHasCommittedText else false,
+                                autoPunctuation = autoPunctuation,
+                                autoCapitalize = autoCapitalize
+                            ),
+                            customCorrectionsText
                         )
                         updateLatestGroup(
                             newGroup = target.copy(
@@ -692,11 +762,14 @@ class CaptionSessionController(
                         val curLast = _state.value.speechGroups.lastOrNull()
                         val target = ensureActiveGroup(now)
                         val isReplacing = curLast != null && curLast.id == target.id
-                        val raw = TranscriptDeduplicator.formatWords(
-                            words = event.words,
-                            needsLeadingSpace = if (isReplacing) groupHasCommittedText else false,
-                            autoPunctuation = autoPunctuation,
-                            autoCapitalize = autoCapitalize
+                        val raw = TranscriptDeduplicator.applyCustomCorrections(
+                            TranscriptDeduplicator.formatWords(
+                                words = event.words,
+                                needsLeadingSpace = if (isReplacing) groupHasCommittedText else false,
+                                autoPunctuation = autoPunctuation,
+                                autoCapitalize = autoCapitalize
+                            ),
+                            customCorrectionsText
                         )
                         val text = TranscriptDeduplicator.filterDuplicateCommit(
                             alreadyCommitted = segmentCommittedText.toString(),
@@ -726,11 +799,14 @@ class CaptionSessionController(
                         val target = ensureActiveGroup(now)
                         val isReplacing = curLast != null && curLast.id == target.id
                         val hadPriorBeforeSegment = isReplacing && groupHasCommittedText && segmentCommittedText.isEmpty()
-                        val fullSegmentText = TranscriptDeduplicator.formatWords(
-                            words = event.words,
-                            needsLeadingSpace = hadPriorBeforeSegment,
-                            autoPunctuation = autoPunctuation,
-                            autoCapitalize = autoCapitalize
+                        val fullSegmentText = TranscriptDeduplicator.applyCustomCorrections(
+                            TranscriptDeduplicator.formatWords(
+                                words = event.words,
+                                needsLeadingSpace = hadPriorBeforeSegment,
+                                autoPunctuation = autoPunctuation,
+                                autoCapitalize = autoCapitalize
+                            ),
+                            customCorrectionsText
                         )
                         val prevText = segmentCommittedText.toString()
                         if (fullSegmentText != prevText) {
@@ -805,6 +881,8 @@ class CaptionSessionController(
 
     companion object {
         private const val CROSS_PACK_PROBE_SAMPLES = 16_000 * 2 + 9_600 // ~2.6s @ 16kHz
+        private const val PROBE_PREROLL_SAMPLES = 8_000 // ~0.5s pre-roll so first syllable isn't clipped
+        private const val PROBE_SPEECH_RMS_THRESHOLD = 0.04f
         private const val MAX_VISIBLE_GROUPS = 24
     }
 }
